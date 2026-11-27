@@ -4,7 +4,9 @@ from pathlib import Path
 
 import asyncio
 import os
+import random
 import time
+import uuid
 import json
 import json_repair
 from typing import TYPE_CHECKING, Any, AsyncIterator, overload, Literal
@@ -2624,6 +2626,251 @@ async def _merge_edges_then_upsert(
     )
 
 
+
+def _dual_write_to_uuid(val: Any) -> uuid.UUID:
+    if isinstance(val, uuid.UUID):
+        return val
+    if not isinstance(val, str):
+        return uuid.UUID(str(val))
+    for prefix in ("chunk-", "ent-", "rel-", "doc-", "node-", "edge-"):
+        if val.startswith(prefix):
+            val = val[len(prefix) :]
+            break
+    clean_val = val.replace("-", "")
+    if len(clean_val) == 32:
+        try:
+            return uuid.UUID(clean_val)
+        except ValueError:
+            pass
+    return uuid.uuid5(uuid.NAMESPACE_DNS, str(val))
+
+
+def prepare_pg_dual_write_records(
+    workspace_id: str,
+    entities: list[dict[str, Any]],
+    relations: list[dict[str, Any]],
+) -> tuple[
+    list[tuple[uuid.UUID, uuid.UUID, str]],
+    list[tuple[uuid.UUID, uuid.UUID, uuid.UUID, uuid.UUID, str]],
+    list[tuple[uuid.UUID, uuid.UUID]],
+    list[tuple[uuid.UUID, uuid.UUID]],
+]:
+    """Build (entities, relations, chunk_entities, chunk_relations) tuples matching PG dual-write."""
+    effective_ws = workspace_id or "default"
+    ws_uuid = _dual_write_to_uuid(effective_ws)
+
+    entity_insert_data: list[tuple[uuid.UUID, uuid.UUID, str]] = []
+    chunk_entity_insert_data: list[tuple[uuid.UUID, uuid.UUID]] = []
+    seen_entities: set[str] = set()
+
+    for entity_data in entities:
+        if not entity_data or not entity_data.get("entity_name"):
+            continue
+        entity_name = entity_data["entity_name"]
+        if entity_name in seen_entities:
+            continue
+        seen_entities.add(entity_name)
+
+        entity_uuid = _dual_write_to_uuid(
+            compute_mdhash_id(entity_name, prefix="ent-", workspace=effective_ws)
+        )
+        entity_insert_data.append((entity_uuid, ws_uuid, entity_name))
+
+        source_id_str = entity_data.get("source_id", "")
+        if source_id_str:
+            for chunk_id_str in source_id_str.split(GRAPH_FIELD_SEP):
+                if chunk_id_str.strip():
+                    chunk_uuid = _dual_write_to_uuid(chunk_id_str.strip())
+                    chunk_entity_insert_data.append((chunk_uuid, entity_uuid))
+
+    relation_insert_data: list[
+        tuple[uuid.UUID, uuid.UUID, uuid.UUID, uuid.UUID, str]
+    ] = []
+    chunk_relation_insert_data: list[tuple[uuid.UUID, uuid.UUID]] = []
+    seen_relations: set[uuid.UUID] = set()
+
+    for edge_data in relations:
+        if not edge_data:
+            continue
+        src_name = edge_data["src_id"]
+        tgt_name = edge_data["tgt_id"]
+        relation_type = edge_data.get("keywords", "UNKNOWN")
+
+        for ent_name in (src_name, tgt_name):
+            if ent_name not in seen_entities:
+                seen_entities.add(ent_name)
+                entity_uuid = _dual_write_to_uuid(
+                    compute_mdhash_id(ent_name, prefix="ent-", workspace=effective_ws)
+                )
+                entity_insert_data.append((entity_uuid, ws_uuid, ent_name))
+
+        if not edge_data.get("directed") and src_name > tgt_name:
+            src_name, tgt_name = tgt_name, src_name
+
+        relation_uuid = _dual_write_to_uuid(
+            compute_mdhash_id(src_name + tgt_name, prefix="rel-", workspace=effective_ws)
+        )
+        if relation_uuid in seen_relations:
+            continue
+        seen_relations.add(relation_uuid)
+
+        src_entity_uuid = _dual_write_to_uuid(
+            compute_mdhash_id(src_name, prefix="ent-", workspace=effective_ws)
+        )
+        tgt_entity_uuid = _dual_write_to_uuid(
+            compute_mdhash_id(tgt_name, prefix="ent-", workspace=effective_ws)
+        )
+        relation_insert_data.append(
+            (relation_uuid, ws_uuid, src_entity_uuid, tgt_entity_uuid, relation_type)
+        )
+
+        source_id_str = edge_data.get("source_id", "")
+        if source_id_str:
+            for chunk_id_str in source_id_str.split(GRAPH_FIELD_SEP):
+                if chunk_id_str.strip():
+                    chunk_uuid = _dual_write_to_uuid(chunk_id_str.strip())
+                    chunk_relation_insert_data.append((chunk_uuid, relation_uuid))
+
+    return (
+        entity_insert_data,
+        relation_insert_data,
+        chunk_entity_insert_data,
+        chunk_relation_insert_data,
+    )
+
+
+async def dual_write_kg_to_postgres(
+    workspace_id: str,
+    entities: list[dict[str, Any]],
+    relations: list[dict[str, Any]],
+    *,
+    doc_id: str = "",
+    db: Any = None,
+) -> dict[str, int]:
+    """Upsert entity/relation/chunk-link records into PostgreSQL using deadlock-safe SQL."""
+    from lightrag.kg.postgres_impl import ClientManager
+    import asyncpg
+
+    if db is None:
+        db = await ClientManager.get_client()
+    if db is None:
+        return {"entities": 0, "relations": 0, "chunk_entities": 0, "chunk_relations": 0}
+
+    effective_ws = workspace_id or "default"
+    ws_uuid = _dual_write_to_uuid(effective_ws)
+    doc_uuid = _dual_write_to_uuid(doc_id) if doc_id else None
+    logger.info(
+        f"[{doc_id}] PostgreSQL client acquired for dual-write mapping. "
+        f"Workspace UUID: {ws_uuid}, Doc UUID: {doc_uuid}"
+    )
+
+    (
+        entity_insert_data,
+        relation_insert_data,
+        chunk_entity_insert_data,
+        chunk_relation_insert_data,
+    ) = prepare_pg_dual_write_records(effective_ws, entities, relations)
+
+    tbl_entity = "tbl_lightrag_entity"
+    tbl_relation = "tbl_lightrag_relation"
+    tbl_chunk = "tbl_lightrag_document_chunk"
+    tbl_chunk_entity = "tbl_chunk_entity"
+    tbl_chunk_relation = "tbl_chunk_relation"
+
+    async def _run_inserts(connection: asyncpg.Connection) -> None:
+        async with connection.transaction():
+            if entity_insert_data:
+                await connection.execute("""
+                    CREATE TEMP TABLE _tmp_entity (
+                        id UUID, workspace_id UUID, name VARCHAR(1000)
+                    ) ON COMMIT DROP
+                """)
+                await connection.copy_records_to_table(
+                    "_tmp_entity", records=entity_insert_data
+                )
+                await connection.execute(f"""
+                    INSERT INTO {tbl_entity} (id, workspace_id, name, create_time, update_time)
+                    SELECT id, workspace_id, name, NOW(), NOW() FROM _tmp_entity ORDER BY id
+                    ON CONFLICT (id) DO UPDATE SET update_time = NOW()
+                """)
+
+            if relation_insert_data:
+                await connection.execute("""
+                    CREATE TEMP TABLE _tmp_relation (
+                        id UUID, workspace_id UUID,
+                        source_entity_id UUID, target_entity_id UUID,
+                        relation_type VARCHAR(1000)
+                    ) ON COMMIT DROP
+                """)
+                await connection.copy_records_to_table(
+                    "_tmp_relation", records=relation_insert_data
+                )
+                await connection.execute(f"""
+                    INSERT INTO {tbl_relation} (id, workspace_id, source_entity_id, target_entity_id, relation_type, create_time, update_time)
+                    SELECT id, workspace_id, source_entity_id, target_entity_id, relation_type, NOW(), NOW()
+                    FROM _tmp_relation ORDER BY id
+                    ON CONFLICT (id) DO UPDATE SET update_time = NOW()
+                """)
+
+            if chunk_entity_insert_data:
+                await connection.execute("""
+                    CREATE TEMP TABLE _tmp_chunk_entity (
+                        chunk_id UUID, entity_id UUID
+                    ) ON COMMIT DROP
+                """)
+                await connection.copy_records_to_table(
+                    "_tmp_chunk_entity", records=chunk_entity_insert_data
+                )
+                await connection.execute(f"""
+                    INSERT INTO {tbl_chunk_entity} (chunk_id, entity_id)
+                    SELECT t.chunk_id, t.entity_id
+                    FROM _tmp_chunk_entity t
+                    JOIN {tbl_chunk} c ON c.id = t.chunk_id
+                    JOIN {tbl_entity} e ON e.id = t.entity_id
+                    ORDER BY t.chunk_id, t.entity_id
+                    ON CONFLICT (chunk_id, entity_id) DO NOTHING
+                """)
+
+            if chunk_relation_insert_data:
+                await connection.execute("""
+                    CREATE TEMP TABLE _tmp_chunk_relation (
+                        chunk_id UUID, relation_id UUID
+                    ) ON COMMIT DROP
+                """)
+                await connection.copy_records_to_table(
+                    "_tmp_chunk_relation", records=chunk_relation_insert_data
+                )
+                await connection.execute(f"""
+                    INSERT INTO {tbl_chunk_relation} (chunk_id, relation_id)
+                    SELECT t.chunk_id, t.relation_id
+                    FROM _tmp_chunk_relation t
+                    JOIN {tbl_chunk} c ON c.id = t.chunk_id
+                    JOIN {tbl_relation} r ON r.id = t.relation_id
+                    ORDER BY t.chunk_id, t.relation_id
+                    ON CONFLICT (chunk_id, relation_id) DO NOTHING
+                """)
+
+    for _deadlock_attempt in range(6):
+        try:
+            await db._run_with_retry(_run_inserts)
+            break
+        except asyncpg.exceptions.DeadlockDetectedError:
+            if _deadlock_attempt == 5:
+                raise
+            await asyncio.sleep(0.5 * (_deadlock_attempt + 1) + random.random())
+
+    logger.info(
+        f"[{doc_id}] PostgreSQL relational tables dual-write successfully completed: "
+        f"{len(entity_insert_data)} entities, {len(relation_insert_data)} relations."
+    )
+    return {
+        "entities": len(entity_insert_data),
+        "relations": len(relation_insert_data),
+        "chunk_entities": len(chunk_entity_insert_data),
+        "chunk_relations": len(chunk_relation_insert_data),
+    }
+
+
 async def merge_nodes_and_edges(
     chunk_results: list,
     knowledge_graph_inst: BaseGraphStorage,
@@ -3315,241 +3562,12 @@ async def merge_nodes_and_edges(
 
             # ===== [NEW PostgreSQL Dual-Write relational mapping block] =====
             try:
-                from lightrag.kg.postgres_impl import ClientManager
-                import uuid
-                import asyncpg
-
-                # 1. Fetch ClientManager shared pool and verify active connection
-                db = await ClientManager.get_client()
-                if db is not None:
-                    workspace_id = global_config.get("workspace", "")
-                    if not workspace_id:
-                        workspace_id = "default"
-
-                    # 1.1 Helper to safely convert keys to UUID objects
-                    def to_uuid(val: Any) -> uuid.UUID:
-                        if isinstance(val, uuid.UUID):
-                            return val
-                        if not isinstance(val, str):
-                            return uuid.UUID(str(val))
-                        for prefix in [
-                            "chunk-",
-                            "ent-",
-                            "rel-",
-                            "doc-",
-                            "node-",
-                            "edge-",
-                        ]:
-                            if val.startswith(prefix):
-                                val = val[len(prefix) :]
-                                break
-                        clean_val = val.replace("-", "")
-                        if len(clean_val) == 32:
-                            try:
-                                return uuid.UUID(clean_val)
-                            except ValueError:
-                                pass
-                        return uuid.uuid5(uuid.NAMESPACE_DNS, str(val))
-
-                    ws_uuid = to_uuid(workspace_id)
-                    doc_uuid = to_uuid(doc_id)
-                    logger.info(
-                        f"[{doc_id}] PostgreSQL client acquired for dual-write mapping. Workspace UUID: {ws_uuid}, Doc UUID: {doc_uuid}"
-                    )
-
-                    # 1.2 Prepare Entity & Chunk-Entity mapping lists
-                    entity_insert_data = []
-                    chunk_entity_insert_data = []
-                    seen_entities = set()
-
-                    for entity_data in processed_entities + all_added_entities:
-                        if not entity_data or not entity_data.get("entity_name"):
-                            continue
-                        entity_name = entity_data["entity_name"]
-                        if entity_name in seen_entities:
-                            continue
-                        seen_entities.add(entity_name)
-
-                        entity_uuid = to_uuid(
-                            compute_mdhash_id(
-                                entity_name, prefix="ent-", workspace=workspace_id
-                            )
-                        )
-                        entity_insert_data.append((entity_uuid, ws_uuid, entity_name))
-
-                        # Map associated chunk IDs (from source_id)
-                        source_id_str = entity_data.get("source_id", "")
-                        if source_id_str:
-                            for chunk_id_str in source_id_str.split(GRAPH_FIELD_SEP):
-                                if chunk_id_str.strip():
-                                    chunk_uuid = to_uuid(chunk_id_str.strip())
-                                    chunk_entity_insert_data.append(
-                                        (chunk_uuid, entity_uuid)
-                                    )
-
-                    # 1.3 Prepare Relation & Chunk-Relation mapping lists
-                    relation_insert_data = []
-                    chunk_relation_insert_data = []
-                    seen_relations = set()
-
-                    for edge_data in processed_edges:
-                        if not edge_data:
-                            continue
-                        src_name = edge_data["src_id"]
-                        tgt_name = edge_data["tgt_id"]
-                        relation_type = edge_data.get("keywords", "UNKNOWN")
-
-                        # Ensure any referenced source or target entities exist in tbl_lightrag_entity
-                        for ent_name in [src_name, tgt_name]:
-                            if ent_name not in seen_entities:
-                                seen_entities.add(ent_name)
-                                entity_uuid = to_uuid(
-                                    compute_mdhash_id(
-                                        ent_name, prefix="ent-", workspace=workspace_id
-                                    )
-                                )
-                                entity_insert_data.append(
-                                    (entity_uuid, ws_uuid, ent_name)
-                                )
-
-                        # Undirected relations use canonical ordering; directed legal
-                        # relations keep source -> target.
-                        if not edge_data.get("directed") and src_name > tgt_name:
-                            src_name, tgt_name = tgt_name, src_name
-
-                        relation_uuid = to_uuid(
-                            compute_mdhash_id(
-                                src_name + tgt_name,
-                                prefix="rel-",
-                                workspace=workspace_id,
-                            )
-                        )
-
-                        if relation_uuid in seen_relations:
-                            continue
-                        seen_relations.add(relation_uuid)
-
-                        src_entity_uuid = to_uuid(
-                            compute_mdhash_id(
-                                src_name, prefix="ent-", workspace=workspace_id
-                            )
-                        )
-                        tgt_entity_uuid = to_uuid(
-                            compute_mdhash_id(
-                                tgt_name, prefix="ent-", workspace=workspace_id
-                            )
-                        )
-
-                        relation_insert_data.append(
-                            (
-                                relation_uuid,
-                                ws_uuid,
-                                src_entity_uuid,
-                                tgt_entity_uuid,
-                                relation_type,
-                            )
-                        )
-
-                        # Map associated chunk IDs (from source_id)
-                        source_id_str = edge_data.get("source_id", "")
-                        if source_id_str:
-                            for chunk_id_str in source_id_str.split(GRAPH_FIELD_SEP):
-                                if chunk_id_str.strip():
-                                    chunk_uuid = to_uuid(chunk_id_str.strip())
-                                    chunk_relation_insert_data.append(
-                                        (chunk_uuid, relation_uuid)
-                                    )
-
-                    # All document types (including legal) use the shared lightrag tables
-                    tbl_entity = "tbl_lightrag_entity"
-                    tbl_relation = "tbl_lightrag_relation"
-                    tbl_chunk = "tbl_lightrag_document_chunk"
-                    tbl_chunk_entity = "tbl_chunk_entity"
-                    tbl_chunk_relation = "tbl_chunk_relation"
-
-                    # 1.4 Perform Transactional bulk insert operations with automatic retries
-                    async def _run_inserts(connection: asyncpg.Connection) -> None:
-                        async with connection.transaction():
-                            # Insert entities
-                            if entity_insert_data:
-                                await connection.execute("""
-                                    CREATE TEMP TABLE _tmp_entity (
-                                        id UUID, workspace_id UUID, name VARCHAR(1000)
-                                    ) ON COMMIT DROP
-                                """)
-                                await connection.copy_records_to_table(
-                                    "_tmp_entity", records=entity_insert_data
-                                )
-                                await connection.execute(f"""
-                                    INSERT INTO {tbl_entity} (id, workspace_id, name, create_time, update_time)
-                                    SELECT id, workspace_id, name, NOW(), NOW() FROM _tmp_entity
-                                    ON CONFLICT (id) DO UPDATE SET update_time = NOW()
-                                """)
-
-                            # Insert relations
-                            if relation_insert_data:
-                                await connection.execute("""
-                                    CREATE TEMP TABLE _tmp_relation (
-                                        id UUID, workspace_id UUID, 
-                                        source_entity_id UUID, target_entity_id UUID,
-                                        relation_type VARCHAR(1000)
-                                    ) ON COMMIT DROP
-                                """)
-                                await connection.copy_records_to_table(
-                                    "_tmp_relation", records=relation_insert_data
-                                )
-                                await connection.execute(f"""
-                                    INSERT INTO {tbl_relation} (id, workspace_id, source_entity_id, target_entity_id, relation_type, create_time, update_time)
-                                    SELECT id, workspace_id, source_entity_id, target_entity_id, relation_type, NOW(), NOW()
-                                    FROM _tmp_relation
-                                    ON CONFLICT (id) DO UPDATE SET update_time = NOW()
-                                """)
-
-                            # Insert chunk-entity mappings
-                            if chunk_entity_insert_data:
-                                await connection.execute("""
-                                    CREATE TEMP TABLE _tmp_chunk_entity (
-                                        chunk_id UUID, entity_id UUID
-                                    ) ON COMMIT DROP
-                                """)
-                                await connection.copy_records_to_table(
-                                    "_tmp_chunk_entity", records=chunk_entity_insert_data
-                                )
-                                await connection.execute(f"""
-                                    INSERT INTO {tbl_chunk_entity} (chunk_id, entity_id)
-                                    SELECT t.chunk_id, t.entity_id
-                                    FROM _tmp_chunk_entity t
-                                    JOIN {tbl_chunk} c ON c.id = t.chunk_id
-                                    JOIN {tbl_entity} e ON e.id = t.entity_id
-                                    ON CONFLICT (chunk_id, entity_id) DO NOTHING
-                                """)
-
-                            # Insert chunk-relation mappings
-                            if chunk_relation_insert_data:
-                                await connection.execute("""
-                                    CREATE TEMP TABLE _tmp_chunk_relation (
-                                        chunk_id UUID, relation_id UUID
-                                    ) ON COMMIT DROP
-                                """)
-                                await connection.copy_records_to_table(
-                                    "_tmp_chunk_relation",
-                                    records=chunk_relation_insert_data,
-                                )
-                                await connection.execute(f"""
-                                    INSERT INTO {tbl_chunk_relation} (chunk_id, relation_id)
-                                    SELECT t.chunk_id, t.relation_id
-                                    FROM _tmp_chunk_relation t
-                                    JOIN {tbl_chunk} c ON c.id = t.chunk_id
-                                    JOIN {tbl_relation} r ON r.id = t.relation_id
-                                    ON CONFLICT (chunk_id, relation_id) DO NOTHING
-                                """)
-
-                    await db._run_with_retry(_run_inserts)
-                    logger.info(
-                        f"[{doc_id}] PostgreSQL relational tables dual-write successfully completed: "
-                        f"{len(entity_insert_data)} entities, {len(relation_insert_data)} relations."
-                    )
-
+                await dual_write_kg_to_postgres(
+                    global_config.get("workspace", ""),
+                    processed_entities + all_added_entities,
+                    processed_edges,
+                    doc_id=doc_id,
+                )
             except Exception as dwe:
                 logger.error(
                     f"[{doc_id}] PostgreSQL dual-write exception: {dwe}", exc_info=True

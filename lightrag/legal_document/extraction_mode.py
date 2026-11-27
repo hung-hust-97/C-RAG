@@ -23,7 +23,7 @@ class ExtractionMode(StrEnum):
     KG_RULE_ONLY_FALLBACK = "KG_RULE_ONLY_FALLBACK"
 
 
-VALID_LEGAL_STATUS_CODES = {"VALID", "CHUA_CO_HIEU_LUC", "KNOWN"}
+VALID_LEGAL_STATUS_CODES = {"VALID", "EXPIRED_PARTIALLY", "CHUA_CO_HIEU_LUC", "KNOWN"}
 VECTOR_ONLY_PROCESSING_STATUSES = {"DUPLICATED"}
 
 BOILERPLATE_MARKERS = (
@@ -136,6 +136,8 @@ def _legal_status_code(value: Any) -> str | None:
 
 
 def _has_inactive_legal_status(doc_meta: dict[str, Any]) -> bool:
+    if _as_bool(os.getenv("LEGAL_KG_INCLUDE_INACTIVE_STATUS", "false")):
+        return False
     for key in ("legal_status_code", "legal_status", "status"):
         code = _legal_status_code(_metadata_value(doc_meta, key))
         if code is not None:

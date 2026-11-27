@@ -173,6 +173,10 @@ class PromptManager:
                     )
                 prompt = self.prompts[key]
             
+            # Normalize list-of-strings prompts (e.g., *_examples) to a single string
+            if isinstance(prompt, list) and prompt and all(isinstance(item, str) and item for item in prompt):
+                prompt = "\n".join(prompt)
+
             # Validate that we got a non-empty prompt
             if not prompt or not isinstance(prompt, str):
                 logger.warning(f"Prompt '{key}' is empty or invalid. Using fallback.")

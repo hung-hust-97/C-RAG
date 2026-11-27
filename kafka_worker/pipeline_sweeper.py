@@ -54,7 +54,8 @@ def _skip_legal_kg_sql(alias: str = "") -> str:
     prefix = f"{alias}." if alias else ""
     return (
         f" AND NOT ({prefix}stage IN {_KG_STAGES_SQL}"
-        f" AND COALESCE({prefix}event_json->>'doc_type', {prefix}event_json->'metadata'->>'doc_type', '') = 'legal')"
+        f" AND COALESCE({prefix}event_json->>'doc_type', {prefix}event_json->'metadata'->>'doc_type', '') = 'legal'"
+        f" AND {prefix}run_id NOT LIKE '%-kgrebuild-%')"
     )
 
 # Documents stuck longer than this threshold are eligible for recovery
@@ -699,7 +700,7 @@ async def sweep_orphaned_documents(table_name: str = "lightrag_pipeline_stage_ru
                 )
           )
           AND EXTRACT(EPOCH FROM (NOW() - ee.oldest_update)) > $1::double precision
-          {"AND COALESCE(ee.doc_type, ee.meta_doc_type, '') <> 'legal'" if _legal_kg_disabled() else ""}
+          {"AND (COALESCE(ee.doc_type, ee.meta_doc_type, '') <> 'legal' OR ee.run_id LIKE '%-kgrebuild-%')" if _legal_kg_disabled() else ""}
         LIMIT $3::int
         """,
         [STUCK_THRESHOLD_SECONDS, stuck_pending_seconds, batch_size],
@@ -765,6 +766,8 @@ async def sweep_orphaned_documents(table_name: str = "lightrag_pipeline_stage_ru
             "input_artifact_uris": input_uris,
             "doc_type": canonical_doc_type,
         }
+        if "-kgrebuild-" in str(run_id):
+            meta["kg_rebuild"] = True
         if legal_doc_id is not None:
             meta["legal_document_id"] = legal_doc_id
         if row.get("document_name"):
@@ -925,6 +928,8 @@ async def sweep_orphaned_kg_embedding_documents(
                 "kg_vector_payload_artifact_uri": payload_uri,
                 "doc_type": canonical_doc_type,
             }
+            if "-kgrebuild-" in str(run_id):
+                meta["kg_rebuild"] = True
             if legal_doc_id is not None:
                 meta["legal_document_id"] = legal_doc_id
             if row.get("document_name"):

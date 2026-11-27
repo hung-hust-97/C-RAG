@@ -686,6 +686,13 @@ class StageRunner:
         except Exception:
             pass
 
+        if event.metadata.get("kg_rebuild") and event.stage_name in {
+            StageName.ENTITY_EXTRACTION,
+            StageName.KG_MERGE,
+            StageName.KG_EMBEDDING,
+        }:
+            return False
+
         try:
             rag = await self.context.get_rag_for_event(event, profile=event.stage)
             status_doc = await rag.doc_status.get_by_id(event.doc_id)

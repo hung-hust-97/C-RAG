@@ -24,6 +24,53 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+async def extract_chunk_batch(
+    rag: Any,
+    chunks: dict[str, dict[str, Any]],
+    *,
+    max_async_override: int | None = None,
+    debug_sync: bool = False,
+) -> tuple[list[Any], Counter[str]]:
+    """Run entity extraction on a chunk dict with the same settings as the pipeline stage."""
+    doc_types = {chunk.get("doc_type", "general") for chunk in chunks.values()}
+    doc_type = "legal" if doc_types == {"legal"} else "general"
+    mode_counts: Counter[str] = Counter()
+    if doc_type == "legal":
+        mode_counts.update(
+            classify_chunk_extraction_mode(chunk).value for chunk in chunks.values()
+        )
+
+    original_llm_max_async = rag.llm_model_max_async
+    target_llm_max_async = original_llm_max_async
+    if max_async_override is not None and max_async_override > 0:
+        target_llm_max_async = min(target_llm_max_async, max_async_override)
+    if debug_sync:
+        target_llm_max_async = 1
+    mutated_max_async = target_llm_max_async != original_llm_max_async
+    if mutated_max_async:
+        rag.llm_model_max_async = target_llm_max_async
+
+    mutated_addon_params = (
+        rag.addon_params.get("entity_extraction_skip_failed_chunks") is not False
+    )
+    original_addon_params = dict(rag.addon_params) if mutated_addon_params else None
+    if mutated_addon_params:
+        rag.addon_params["entity_extraction_skip_failed_chunks"] = False
+    try:
+        extraction_results = await rag._process_extract_entities(
+            chunks,
+            pipeline_status={"latest_message": "", "history_messages": []},
+            pipeline_status_lock=asyncio.Lock(),
+            doc_type=doc_type,
+        )
+    finally:
+        if mutated_max_async:
+            rag.llm_model_max_async = original_llm_max_async
+        if mutated_addon_params and original_addon_params is not None:
+            rag.addon_params = original_addon_params
+    return extraction_results, mode_counts
+
+
 async def run_entity_extraction_stage(
     event: PipelineStageEvent, context: Any
 ) -> StageResult:
@@ -51,32 +98,12 @@ async def run_entity_extraction_stage(
         raise ValueError("entity_extraction stage received no chunks")
     chunks = filtered
 
-    doc_types = {chunk.get("doc_type", "general") for chunk in chunks.values()}
-    doc_type = "legal" if doc_types == {"legal"} else "general"
-    mode_counts: Counter[str] = Counter()
-    if doc_type == "legal":
-        mode_counts.update(
-            classify_chunk_extraction_mode(chunk).value for chunk in chunks.values()
-        )
-
-    original_llm_max_async = rag.llm_model_max_async
-    original_addon_params = dict(rag.addon_params)
-    max_async_override = _env_int("PIPELINE_ENTITY_EXTRACTION_MAX_ASYNC", 54)
-    if max_async_override > 0:
-        rag.llm_model_max_async = min(rag.llm_model_max_async, max_async_override)
-    if event.debug_sync or context.debug_sync:
-        rag.llm_model_max_async = 1
-    rag.addon_params["entity_extraction_skip_failed_chunks"] = False
-    try:
-        extraction_results = await rag._process_extract_entities(
-            chunks,
-            pipeline_status={"latest_message": "", "history_messages": []},
-            pipeline_status_lock=asyncio.Lock(),
-            doc_type=doc_type,
-        )
-    finally:
-        rag.llm_model_max_async = original_llm_max_async
-        rag.addon_params = original_addon_params
+    extraction_results, mode_counts = await extract_chunk_batch(
+        rag,
+        chunks,
+        max_async_override=_env_int("PIPELINE_ENTITY_EXTRACTION_MAX_ASYNC", 54),
+        debug_sync=bool(event.debug_sync or context.debug_sync),
+    )
 
     artifact = await context.artifact_store.write_jsonl(
         run_id=event.run_id,

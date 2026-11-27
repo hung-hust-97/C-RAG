@@ -63,6 +63,73 @@ READ_RETRY = retry(
 )
 
 
+
+
+# Neo4j RANGE index keys (used by the per-workspace UNIQUE constraint on entity_id) have a size
+# limit; an LLM-extracted "entity name" above it makes the whole write batch fail. Such names are
+# extraction garbage, so they are skipped (with a warning) instead of failing the batch.
+NEO4J_MAX_ENTITY_ID_BYTES = int(os.getenv("NEO4J_MAX_ENTITY_ID_BYTES", "4000"))
+
+
+def _entity_id_too_long(entity_id: Any) -> bool:
+    if entity_id is None:
+        return False
+    return len(str(entity_id).encode("utf-8")) > NEO4J_MAX_ENTITY_ID_BYTES
+
+
+def _filter_oversized_nodes(
+    nodes_data: list[tuple[str, dict[str, str]]],
+) -> tuple[list[tuple[str, dict[str, str]]], list[str]]:
+    kept, skipped = [], []
+    for node_id, properties in nodes_data:
+        if _entity_id_too_long(node_id):
+            skipped.append(str(node_id))
+        else:
+            kept.append((node_id, properties))
+    return kept, skipped
+
+
+def _filter_oversized_edges(
+    edges_data: list[tuple[str, str, dict[str, str]]],
+) -> tuple[list[tuple[str, str, dict[str, str]]], int]:
+    kept, skipped = [], 0
+    for src, tgt, properties in edges_data:
+        if _entity_id_too_long(src) or _entity_id_too_long(tgt):
+            skipped += 1
+        else:
+            kept.append((src, tgt, properties))
+    return kept, skipped
+
+
+def _raise_if_apoc_iterate_failed(record: Any, operation: str) -> None:
+    """Raise RuntimeError if apoc.periodic.iterate reported failed batches or operations."""
+    if record is None:
+        return
+    failed_batches = int(record["failedBatches"] or 0)
+    failed_ops = int(record["failedOperations"] or 0)
+    if failed_batches <= 0 and failed_ops <= 0:
+        return
+    error_messages = (
+        record.get("errorMessages")
+        if hasattr(record, "get")
+        else record["errorMessages"]
+    )
+    first_msg = ""
+    if isinstance(error_messages, dict) and error_messages:
+        msg_key, msg_count = next(iter(error_messages.items()))
+        first_msg = f"{msg_key} (count={msg_count})"
+    elif isinstance(error_messages, (list, tuple)) and error_messages:
+        first_msg = str(error_messages[0])
+    elif error_messages:
+        first_msg = str(error_messages)
+    if len(first_msg) > 300:
+        first_msg = first_msg[:300]
+    raise RuntimeError(
+        f"APOC {operation} failed: failedBatches={failed_batches}, "
+        f"failedOperations={failed_ops}, error={first_msg}"
+    )
+
+
 @final
 @dataclass
 class Neo4JStorage(BaseGraphStorage):
@@ -1106,6 +1173,12 @@ class Neo4JStorage(BaseGraphStorage):
         entity_type = properties["entity_type"]
         if "entity_id" not in properties:
             raise ValueError("Neo4j: node properties must contain an 'entity_id' field")
+        if _entity_id_too_long(node_id) or _entity_id_too_long(properties.get("entity_id")):
+            logger.warning(
+                f"[{self.workspace}] Skipping Neo4j node with oversized entity_id "
+                f"({len(str(node_id).encode('utf-8'))} bytes): {str(node_id)[:80]!r}"
+            )
+            return
 
         # Coerce to str first so membership checks below never raise TypeError
         # regardless of what upstream callers (e.g. API payloads) pass in.
@@ -1178,6 +1251,12 @@ class Neo4JStorage(BaseGraphStorage):
         Raises:
             ValueError: If either source or target node does not exist or is not unique
         """
+        if _entity_id_too_long(source_node_id) or _entity_id_too_long(target_node_id):
+            logger.warning(
+                f"[{self.workspace}] Skipping Neo4j edge with oversized entity_id: "
+                f"{str(source_node_id)[:80]!r} -> {str(target_node_id)[:80]!r}"
+            )
+            return
         try:
             edge_properties = edge_data
             async with self._driver.session(database=self._DATABASE) as session:
@@ -1231,6 +1310,14 @@ class Neo4JStorage(BaseGraphStorage):
         """
         if not nodes_data:
             return
+        nodes_data, skipped_ids = _filter_oversized_nodes(nodes_data)
+        if skipped_ids:
+            logger.warning(
+                f"[{self.workspace}] Skipping {len(skipped_ids)} Neo4j node(s) with entity_id over "
+                f"{NEO4J_MAX_ENTITY_ID_BYTES} bytes, e.g. {skipped_ids[0][:80]!r}"
+            )
+        if not nodes_data:
+            return
 
         workspace_label = self._get_workspace_label()
         
@@ -1276,7 +1363,8 @@ class Neo4JStorage(BaseGraphStorage):
                         result = await tx.run(
                             query, workspace_id=self.workspace, batch=b
                         )
-                        await result.consume()
+                        record = await result.single()
+                        _raise_if_apoc_iterate_failed(record, "upsert_nodes")
                     await session.execute_write(execute_upsert_batch, entity_type, batch)
         except Exception as e:
             logger.warning(f"[{self.workspace}] APOC upsert_nodes failed, falling back to standard UNWIND: {str(e)}")
@@ -1317,6 +1405,14 @@ class Neo4JStorage(BaseGraphStorage):
         """Batch insert or update edges in Neo4j using UNWIND."""
         if not edges_data:
             return
+        edges_data, skipped_edges = _filter_oversized_edges(edges_data)
+        if skipped_edges:
+            logger.warning(
+                f"[{self.workspace}] Skipping {skipped_edges} Neo4j edge(s) with an endpoint entity_id over "
+                f"{NEO4J_MAX_ENTITY_ID_BYTES} bytes"
+            )
+        if not edges_data:
+            return
 
         workspace_label = self._get_workspace_label()
         batch = [
@@ -1340,7 +1436,8 @@ class Neo4JStorage(BaseGraphStorage):
                     result = await tx.run(
                         query, workspace_id=self.workspace, batch=batch
                     )
-                    await result.consume()
+                    record = await result.single()
+                    _raise_if_apoc_iterate_failed(record, "upsert_edges")
                 await session.execute_write(execute_upsert_edges_batch)
         except Exception as e:
             logger.warning(f"[{self.workspace}] APOC upsert_edges failed, falling back to standard UNWIND: {str(e)}")

@@ -2645,6 +2645,12 @@ def _dual_write_to_uuid(val: Any) -> uuid.UUID:
     return uuid.uuid5(uuid.NAMESPACE_DNS, str(val))
 
 
+# Column limits of tbl_lightrag_entity.name and tbl_lightrag_relation.relation_type.
+# UUIDs are still derived from the full strings, so truncation keeps links intact.
+PG_ENTITY_NAME_MAX_CHARS = 1000
+PG_RELATION_TYPE_MAX_CHARS = 255
+
+
 def prepare_pg_dual_write_records(
     workspace_id: str,
     entities: list[dict[str, Any]],
@@ -2674,7 +2680,9 @@ def prepare_pg_dual_write_records(
         entity_uuid = _dual_write_to_uuid(
             compute_mdhash_id(entity_name, prefix="ent-", workspace=effective_ws)
         )
-        entity_insert_data.append((entity_uuid, ws_uuid, entity_name))
+        entity_insert_data.append(
+            (entity_uuid, ws_uuid, entity_name[:PG_ENTITY_NAME_MAX_CHARS])
+        )
 
         source_id_str = entity_data.get("source_id", "")
         if source_id_str:
@@ -2702,7 +2710,9 @@ def prepare_pg_dual_write_records(
                 entity_uuid = _dual_write_to_uuid(
                     compute_mdhash_id(ent_name, prefix="ent-", workspace=effective_ws)
                 )
-                entity_insert_data.append((entity_uuid, ws_uuid, ent_name))
+                entity_insert_data.append(
+                    (entity_uuid, ws_uuid, ent_name[:PG_ENTITY_NAME_MAX_CHARS])
+                )
 
         if not edge_data.get("directed") and src_name > tgt_name:
             src_name, tgt_name = tgt_name, src_name
@@ -2721,7 +2731,13 @@ def prepare_pg_dual_write_records(
             compute_mdhash_id(tgt_name, prefix="ent-", workspace=effective_ws)
         )
         relation_insert_data.append(
-            (relation_uuid, ws_uuid, src_entity_uuid, tgt_entity_uuid, relation_type)
+            (
+                relation_uuid,
+                ws_uuid,
+                src_entity_uuid,
+                tgt_entity_uuid,
+                str(relation_type)[:PG_RELATION_TYPE_MAX_CHARS],
+            )
         )
 
         source_id_str = edge_data.get("source_id", "")

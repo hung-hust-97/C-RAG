@@ -1621,6 +1621,75 @@ async def run_bulk_build(
         next_extract_batch_index += 1
         return asyncio.create_task(_prepare_and_extract(b_index, b_offset, b_docs))
 
+    # Vector upserts of batch i run in the background while batch i+1 merges.
+    # Progress for batch i is only recorded once its vectors are written.
+    pending_vector: tuple[dict[str, Any], asyncio.Task[float]] | None = None
+
+    async def _upsert_batch_vectors(rows: list[dict[str, Any]], label: str) -> float:
+        started = time.perf_counter()
+        for off in range(0, len(rows), BULK_VECTOR_UPSERT_BATCH_SIZE):
+            await upsert_vectors_fn(
+                rag_embed,
+                rows[off : off + BULK_VECTOR_UPSERT_BATCH_SIZE],
+                label_suffix=f"doc_id={label} offset={off}",
+            )
+        return time.perf_counter() - started
+
+    async def _finish_pending_vector() -> None:
+        nonlocal pending_vector, current_docs_per_batch, completed_doc_offset
+        assert pending_vector is not None
+        info, task = pending_vector
+        wait_started = time.perf_counter()
+        vector_s = await task
+        vector_wait_s = time.perf_counter() - wait_started
+        pending_vector = None
+        b_idx = info["batch_index"]
+        mode_counts = info["mode_counts"]
+
+        rss_bytes = rss_reader()
+        rss_mb = rss_bytes / (1024 * 1024)
+        next_batch_size = maybe_halve_batch_size(
+            current_docs_per_batch, rss_bytes, mem_limit_bytes
+        )
+        if next_batch_size < current_docs_per_batch:
+            logger_inst.log(
+                f"memory-guard batch={b_idx} rss_mb={rss_mb:.1f} "
+                f"limit_mb={mem_limit_bytes / (1024 * 1024):.1f} "
+                f"halving docs_per_batch {current_docs_per_batch} -> {next_batch_size} "
+                f"(applies to batches not yet scheduled)"
+            )
+
+        completed_doc_offset = info["doc_offset"] + info["doc_count"]
+        cumulative["docs"] += info["doc_count"]
+        cumulative["chunks"] += mode_counts["chunks"]
+        cumulative["llm_chunks"] += mode_counts["llm_chunks"]
+        cumulative["rule_chunks"] += mode_counts["rule_chunks"]
+        cumulative["vector_only_chunks"] += mode_counts["vector_only_chunks"]
+        cumulative["entities"] += info["entities"]
+        cumulative["relations"] += info["relations"]
+        cumulative["batches"] += 1
+
+        progress_payload = {
+            "workspace_id": workspace_id,
+            "tag": tag,
+            "last_completed_batch": b_idx,
+            "next_doc_offset": completed_doc_offset,
+            "total_docs": len(docs),
+            "docs_per_batch": next_batch_size,
+            "cumulative": cumulative,
+            "updated_at": _utc_now_iso(),
+        }
+        _write_json_atomic(progress_path, progress_payload)
+
+        logger_inst.log(
+            f"batch={b_idx} docs={info['doc_count']} chunks={mode_counts['chunks']} "
+            f"llm_chunks={mode_counts['llm_chunks']} rule_chunks={mode_counts['rule_chunks']} "
+            f"extract_s={info['extract_s']:.2f} merge_s={info['merge_s']:.2f} "
+            f"vector_s={vector_s:.2f} vector_wait_s={vector_wait_s:.2f} "
+            f"entities={info['entities']} relations={info['relations']} rss_mb={rss_mb:.1f}"
+        )
+        current_docs_per_batch = next_batch_size
+
     current_task: asyncio.Task[dict[str, Any]] | None = _schedule_next_extract(
         current_docs_per_batch
     )
@@ -1674,66 +1743,47 @@ async def run_bulk_build(
             )
             batch_relations = len(merge_result.get("relations", []))
 
-            vector_started = time.perf_counter()
-            for off in range(0, len(vector_rows), BULK_VECTOR_UPSERT_BATCH_SIZE):
-                chunk_rows = vector_rows[off : off + BULK_VECTOR_UPSERT_BATCH_SIZE]
-                await upsert_vectors_fn(
-                    rag_embed,
-                    chunk_rows,
-                    label_suffix=f"doc_id={batch_doc_label} offset={off}",
-                )
-            vector_s = time.perf_counter() - vector_started
+            # Batch i-1 vectors were written while this batch merged; finish them
+            # (and record their progress) before queueing batch i, so upserts of
+            # the same entity stay in batch order.
+            if pending_vector is not None:
+                await _finish_pending_vector()
 
-            rss_bytes = rss_reader()
-            rss_mb = rss_bytes / (1024 * 1024)
-            next_batch_size = maybe_halve_batch_size(
-                current_docs_per_batch, rss_bytes, mem_limit_bytes
-            )
-            if next_batch_size < current_docs_per_batch:
-                delay_note = (
-                    f" (applies from batch {b_idx + 2}; batch {b_idx + 1} already pipelined)"
-                    if next_task is not None
-                    else ""
-                )
-                logger_inst.log(
-                    f"memory-guard batch={b_idx} rss_mb={rss_mb:.1f} "
-                    f"limit_mb={mem_limit_bytes / (1024 * 1024):.1f} "
-                    f"halving docs_per_batch {current_docs_per_batch} -> {next_batch_size}{delay_note}"
-                )
-
-            completed_doc_offset = int(extracted["doc_offset"]) + b_doc_count
-            cumulative["docs"] += b_doc_count
-            cumulative["chunks"] += mode_counts["chunks"]
-            cumulative["llm_chunks"] += mode_counts["llm_chunks"]
-            cumulative["rule_chunks"] += mode_counts["rule_chunks"]
-            cumulative["vector_only_chunks"] += mode_counts["vector_only_chunks"]
-            cumulative["entities"] += batch_entities
-            cumulative["relations"] += batch_relations
-            cumulative["batches"] += 1
-
-            progress_payload = {
-                "workspace_id": workspace_id,
-                "tag": tag,
-                "last_completed_batch": b_idx,
-                "next_doc_offset": completed_doc_offset,
-                "total_docs": len(docs),
-                "docs_per_batch": next_batch_size,
-                "cumulative": cumulative,
-                "updated_at": _utc_now_iso(),
-            }
-            _write_json_atomic(progress_path, progress_payload)
-
-            logger_inst.log(
-                f"batch={b_idx} docs={b_doc_count} chunks={mode_counts['chunks']} "
-                f"llm_chunks={mode_counts['llm_chunks']} rule_chunks={mode_counts['rule_chunks']} "
-                f"extract_s={extract_s:.2f} merge_s={merge_s:.2f} vector_s={vector_s:.2f} "
-                f"entities={batch_entities} relations={batch_relations} rss_mb={rss_mb:.1f}"
+            pending_vector = (
+                {
+                    "batch_index": b_idx,
+                    "doc_offset": int(extracted["doc_offset"]),
+                    "doc_count": b_doc_count,
+                    "mode_counts": mode_counts,
+                    "extract_s": extract_s,
+                    "merge_s": merge_s,
+                    "entities": batch_entities,
+                    "relations": batch_relations,
+                },
+                asyncio.create_task(_upsert_batch_vectors(vector_rows, batch_doc_label)),
             )
 
-            current_docs_per_batch = next_batch_size
             current_task = next_task
             next_task = None
+
+        if pending_vector is not None:
+            await _finish_pending_vector()
+    except Exception:
+        # Keep the progress of a batch whose vectors are (or will be) written,
+        # so a resume does not redo it.
+        if pending_vector is not None:
+            failed_batch = pending_vector[0]["batch_index"]
+            try:
+                await _finish_pending_vector()
+            except Exception as vector_exc:
+                logger_inst.log(
+                    f"batch={failed_batch} vector upsert failed during shutdown: {vector_exc}"
+                )
+        raise
     finally:
+        if pending_vector is not None and not pending_vector[1].done():
+            pending_vector[1].cancel()
+            await asyncio.gather(pending_vector[1], return_exceptions=True)
         for pending in (current_task, next_task):
             if pending is not None and not pending.done():
                 pending.cancel()

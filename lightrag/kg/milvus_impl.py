@@ -2326,7 +2326,9 @@ class MilvusVectorDBStorage(BaseVectorStorage):
                         self._milvus_call,
                         "upsert",
                         lambda client, bd=sub_batch, c=col_name: client.upsert(
-                            collection_name=c, data=bd
+                            collection_name=c,
+                            data=bd,
+                            timeout=_get_env_int("MILVUS_UPSERT_TIMEOUT_SECONDS", 300),
                         ),
                     )
                     results.append(result)

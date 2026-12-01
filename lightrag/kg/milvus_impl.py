@@ -11,6 +11,21 @@ import numpy as np
 from lightrag.utils import logger, compute_mdhash_id
 from ..base import BaseVectorStorage
 from ..constants import DEFAULT_MAX_FILE_PATH_LENGTH
+
+# Byte limits of the VARCHAR fields in the entity/relationship collections; longer values
+# (e.g. an LLM-invented entity_type) make Milvus reject the whole upsert batch.
+MILVUS_VARCHAR_MAX_BYTES = {
+    "entity_name": 512,
+    "src_id": 512,
+    "tgt_id": 512,
+    "entity_type": 128,
+    "keywords": 512,
+    "legal_status": 64,
+    "effective_date": 64,
+    "expiry_date": 64,
+    "issuing_authority": 255,
+    "document_number": 255,
+}
 from ..kg.shared_storage import get_data_init_lock
 from ..legal_document.status import normalize_legal_document_status
 import pipmaster as pm
@@ -2160,11 +2175,11 @@ class MilvusVectorDBStorage(BaseVectorStorage):
             
             # Enforce dynamic field size limit (~65536 bytes)
             # 1. Truncate specific known fields first
-            for field in ["entity_name", "src_id", "tgt_id"]:
+            for field, max_bytes in MILVUS_VARCHAR_MAX_BYTES.items():
                 if field in meta_dict and isinstance(meta_dict[field], str):
                     encoded = meta_dict[field].encode("utf-8")
-                    if len(encoded) > 512:
-                        meta_dict[field] = encoded[:512].decode("utf-8", errors="ignore")
+                    if len(encoded) > max_bytes:
+                        meta_dict[field] = encoded[:max_bytes].decode("utf-8", errors="ignore")
             
             MAX_DYN_SIZE = 60000
             
@@ -2371,11 +2386,11 @@ class MilvusVectorDBStorage(BaseVectorStorage):
                 ]
             }
             
-            for field in ["entity_name", "src_id", "tgt_id"]:
+            for field, max_bytes in MILVUS_VARCHAR_MAX_BYTES.items():
                 if field in meta_dict and isinstance(meta_dict[field], str):
                     encoded = meta_dict[field].encode("utf-8")
-                    if len(encoded) > 512:
-                        meta_dict[field] = encoded[:512].decode("utf-8", errors="ignore")
+                    if len(encoded) > max_bytes:
+                        meta_dict[field] = encoded[:max_bytes].decode("utf-8", errors="ignore")
             
             MAX_DYN_SIZE = 60000
             

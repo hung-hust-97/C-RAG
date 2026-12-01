@@ -10,6 +10,7 @@ from lightrag.constants import DEFAULT_LEGAL_ENTITY_TYPES, GRAPH_FIELD_SEP
 from lightrag.legal_document.extraction_mode import ExtractionMode
 from lightrag.legal_document.extraction_mode import classify_chunk_extraction_mode
 from lightrag.legal_document.extraction import extract_legal_cross_chunk_relations
+from lightrag.legal_document.generic_names import drop_generic_legal_structure_items
 from lightrag.legal_document.hierarchy import append_legal_hierarchy_results
 from lightrag.legal_document.rule_extractor import extract_legal_rule_kg
 from lightrag.legal_document.status import load_legal_document_statuses
@@ -304,4 +305,15 @@ async def extract_legal_entities(
         llm_seconds,
         error_count,
     )
+    if _env_bool("LEGAL_KG_DROP_GENERIC_STRUCTURE", True):
+        all_results, dropped_e, dropped_r = drop_generic_legal_structure_items(
+            all_results
+        )
+        if dropped_e or dropped_r:
+            logger.info(
+                "[LegalExtraction] doc_id=%s dropped generic structure entities=%s relations=%s",
+                doc_id,
+                dropped_e,
+                dropped_r,
+            )
     return await append_legal_hierarchy_results(kg_chunks, all_results)

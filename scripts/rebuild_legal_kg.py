@@ -12,6 +12,7 @@ Sub-commands:
   neo4j-dedupe  Merge duplicate Neo4j entity nodes in a workspace and enforce uniqueness constraint.
   plan-all      Estimate docs/chunks/extraction modes and PG KG sizes across all legal workspaces.
   rollout       Orchestrate parallel backup -> wipe -> bulk-build across planned legal workspaces.
+  cleanup-generic  Remove generic legal-structure KG entities and touching relations from built workspaces.
 """
 
 from __future__ import annotations
@@ -70,6 +71,10 @@ from lightrag.legal_document.extraction_mode import (  # noqa: E402
     ExtractionMode,
     classify_chunk_extraction_mode,
 )
+from lightrag.legal_document.generic_names import (  # noqa: E402
+    drop_generic_legal_structure_items,
+    is_generic_legal_structure_name,
+)
 from lightrag.legal_document.rule_extractor import extract_legal_rule_kg  # noqa: E402
 from lightrag.operate import (  # noqa: E402
     dual_write_kg_to_postgres,
@@ -104,6 +109,7 @@ WIPE_BATCH_SIZE = 5000
 LOCK_WAIT_THRESHOLD = 20
 LOCK_WAIT_SLEEP_SECONDS = 5.0
 MILVUS_DELETE_SLEEP_SECONDS = 0.5
+CLEANUP_MILVUS_NAME_BATCH = 200
 NEO4J_REL_BATCH_SIZE = 20000
 BULK_VECTOR_UPSERT_BATCH_SIZE = 512
 BULK_MEMORY_RSS_RATIO_THRESHOLD = 0.75
@@ -163,6 +169,13 @@ def _extract_shard_size() -> int:
         return max(1, int(os.getenv("PIPELINE_EXTRACT_CHUNK_SHARD_SIZE", "64")))
     except (TypeError, ValueError):
         return 64
+
+
+def _env_bool(name: str, default: bool = False) -> bool:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
 async def _connect_pg_readonly(timeout: str = "600s") -> asyncpg.Connection:
@@ -1686,7 +1699,10 @@ async def run_bulk_build(
             f"llm_chunks={mode_counts['llm_chunks']} rule_chunks={mode_counts['rule_chunks']} "
             f"extract_s={info['extract_s']:.2f} merge_s={info['merge_s']:.2f} "
             f"vector_s={vector_s:.2f} vector_wait_s={vector_wait_s:.2f} "
-            f"entities={info['entities']} relations={info['relations']} rss_mb={rss_mb:.1f}"
+            f"entities={info['entities']} relations={info['relations']} "
+            f"generic_dropped_entities={info['generic_dropped_entities']} "
+            f"generic_dropped_relations={info['generic_dropped_relations']} "
+            f"rss_mb={rss_mb:.1f}"
         )
         current_docs_per_batch = next_batch_size
 
@@ -1707,6 +1723,14 @@ async def run_bulk_build(
             b_doc_count = int(extracted["doc_count"])
             mode_counts = extracted["mode_counts"]
             batch_results = extracted["results"]
+            generic_dropped_entities = 0
+            generic_dropped_relations = 0
+            if _env_bool("LEGAL_KG_DROP_GENERIC_STRUCTURE", True):
+                (
+                    batch_results,
+                    generic_dropped_entities,
+                    generic_dropped_relations,
+                ) = drop_generic_legal_structure_items(batch_results)
             extract_s = float(extracted["extract_s"])
 
             merge_started = time.perf_counter()
@@ -1759,6 +1783,8 @@ async def run_bulk_build(
                     "merge_s": merge_s,
                     "entities": batch_entities,
                     "relations": batch_relations,
+                    "generic_dropped_entities": generic_dropped_entities,
+                    "generic_dropped_relations": generic_dropped_relations,
                 },
                 asyncio.create_task(_upsert_batch_vectors(vector_rows, batch_doc_label)),
             )
@@ -3095,6 +3121,311 @@ async def cmd_rollout(args: argparse.Namespace) -> None:
     )
 
 
+# ---------------------------------------------------------------- cleanup-generic
+
+
+async def _cleanup_generic_milvus(
+    workspace_id: str,
+    entity_names: list[str],
+    log: _StepLogger,
+) -> dict[str, int]:
+    """Delete by primary key in bounded batches.
+
+    A delete by expression on src_id/tgt_id can match hundreds of thousands of rows at
+    once and produce a WAL message above the Kafka max.message.bytes limit.
+    """
+    deleted_totals = {"legal_relationships": 0, "legal_entities": 0}
+    if not entity_names:
+        return deleted_totals
+
+    sanitized = _sanitize_workspace_for_milvus(workspace_id)
+    client = _milvus()
+    targets = (
+        ("legal_relationships", "(src_id in [{names}] or tgt_id in [{names}])"),
+        ("legal_entities", "entity_name in [{names}]"),
+    )
+    for coll, name_filter in targets:
+        for off in range(0, len(entity_names), CLEANUP_MILVUS_NAME_BATCH):
+            batch = entity_names[off : off + CLEANUP_MILVUS_NAME_BATCH]
+            names_expr = ", ".join(json.dumps(x, ensure_ascii=False) for x in batch)
+            expr = f'workspace_id == "{sanitized}" and ' + name_filter.format(names=names_expr)
+            while True:
+                rows = await asyncio.to_thread(
+                    client.query,
+                    collection_name=coll,
+                    filter=expr,
+                    output_fields=["id"],
+                    limit=WIPE_BATCH_SIZE,
+                )
+                if not rows:
+                    break
+                ids = [str(r["id"]) for r in rows]
+                id_expr = ", ".join(json.dumps(x) for x in ids)
+                await asyncio.to_thread(
+                    client.delete,
+                    collection_name=coll,
+                    filter=f'workspace_id == "{sanitized}" and id in [{id_expr}]',
+                )
+                deleted_totals[coll] += len(ids)
+                log.log(
+                    f"cleanup-generic milvus {coll} ws={sanitized}: "
+                    f"deleted_batch={len(ids)} total={deleted_totals[coll]}"
+                )
+                await asyncio.sleep(MILVUS_DELETE_SLEEP_SECONDS)
+    return deleted_totals
+
+
+async def _cleanup_generic_neo4j(
+    workspace_id: str,
+    entity_names: list[str],
+    log: _StepLogger,
+) -> dict[str, int]:
+    deleted = {"relationships": 0, "nodes": 0}
+    if not entity_names:
+        return deleted
+
+    label = _escape_neo4j_label(workspace_id)
+    driver, db_name = await _open_neo4j()
+    try:
+        async with driver.session(database=db_name) as session:
+            for off in range(0, len(entity_names), WIPE_BATCH_SIZE):
+                batch_names = entity_names[off : off + WIPE_BATCH_SIZE]
+                while True:
+                    rec = await (
+                        await session.run(
+                            f"MATCH (n:`{label}`) WHERE n.entity_id IN $names "
+                            "MATCH (n)-[r]-() WITH DISTINCT r LIMIT $limit "
+                            "DELETE r RETURN count(r) AS cnt",
+                            names=batch_names,
+                            limit=NEO4J_REL_BATCH_SIZE,
+                        )
+                    ).single()
+                    rel_cnt = int(rec["cnt"]) if rec else 0
+                    deleted["relationships"] += rel_cnt
+                    if rel_cnt == 0:
+                        break
+                    log.log(
+                        f"cleanup-generic neo4j db={db_name} label={label}: "
+                        f"deleted_rel_batch={rel_cnt} rel_total={deleted['relationships']}"
+                    )
+
+                node_rec = await (
+                    await session.run(
+                        f"MATCH (n:`{label}`) WHERE n.entity_id IN $names "
+                        "DETACH DELETE n RETURN count(n) AS cnt",
+                        names=batch_names,
+                    )
+                ).single()
+                node_cnt = int(node_rec["cnt"]) if node_rec else 0
+                deleted["nodes"] += node_cnt
+                log.log(
+                    f"cleanup-generic neo4j db={db_name} label={label}: "
+                    f"names_batch={len(batch_names)} deleted_nodes={node_cnt} "
+                    f"node_total={deleted['nodes']}"
+                )
+    finally:
+        await driver.close()
+    return deleted
+
+
+async def _cleanup_generic_pg(
+    conn: asyncpg.Connection,
+    workspace_id: str,
+    entity_ids: list[uuid.UUID],
+    log: _StepLogger,
+) -> dict[str, int]:
+    ws_uuid = uuid.UUID(workspace_id)
+    deleted = {
+        "tbl_chunk_relation": 0,
+        "tbl_lightrag_relation": 0,
+        "tbl_chunk_entity": 0,
+        "tbl_lightrag_entity": 0,
+    }
+    if not entity_ids:
+        return deleted
+
+    for off in range(0, len(entity_ids), WIPE_BATCH_SIZE):
+        ent_batch = entity_ids[off : off + WIPE_BATCH_SIZE]
+        while True:
+            await _wait_for_low_lock_contention(conn, log)
+            async with conn.transaction():
+                await conn.execute("SET LOCAL statement_timeout = '120s'")
+                rel_rows = await conn.fetch(
+                    """
+                    SELECT id
+                    FROM tbl_lightrag_relation
+                    WHERE workspace_id = $1
+                      AND (
+                          source_entity_id = ANY($2::uuid[])
+                          OR target_entity_id = ANY($2::uuid[])
+                      )
+                    LIMIT $3
+                    """,
+                    ws_uuid,
+                    ent_batch,
+                    WIPE_BATCH_SIZE,
+                )
+                if not rel_rows:
+                    break
+                rel_ids = [r["id"] for r in rel_rows]
+                res_cr = await conn.execute(
+                    "DELETE FROM tbl_chunk_relation WHERE relation_id = ANY($1::uuid[])",
+                    rel_ids,
+                )
+                res_r = await conn.execute(
+                    "DELETE FROM tbl_lightrag_relation WHERE workspace_id = $1 AND id = ANY($2::uuid[])",
+                    ws_uuid,
+                    rel_ids,
+                )
+                cr_cnt = int(res_cr.split()[-1])
+                r_cnt = int(res_r.split()[-1])
+                deleted["tbl_chunk_relation"] += cr_cnt
+                deleted["tbl_lightrag_relation"] += r_cnt
+                log.log(
+                    f"cleanup-generic pg relations ws={workspace_id} batch={len(rel_ids)} "
+                    f"chunk_rel_del={cr_cnt} rel_del={r_cnt} totals={deleted}"
+                )
+
+    for off in range(0, len(entity_ids), WIPE_BATCH_SIZE):
+        ent_batch = entity_ids[off : off + WIPE_BATCH_SIZE]
+        await _wait_for_low_lock_contention(conn, log)
+        async with conn.transaction():
+            await conn.execute("SET LOCAL statement_timeout = '120s'")
+            res_ce = await conn.execute(
+                "DELETE FROM tbl_chunk_entity WHERE entity_id = ANY($1::uuid[])",
+                ent_batch,
+            )
+            res_e = await conn.execute(
+                "DELETE FROM tbl_lightrag_entity WHERE workspace_id = $1 AND id = ANY($2::uuid[])",
+                ws_uuid,
+                ent_batch,
+            )
+            ce_cnt = int(res_ce.split()[-1])
+            e_cnt = int(res_e.split()[-1])
+            deleted["tbl_chunk_entity"] += ce_cnt
+            deleted["tbl_lightrag_entity"] += e_cnt
+            log.log(
+                f"cleanup-generic pg entities ws={workspace_id} batch={len(ent_batch)} "
+                f"chunk_ent_del={ce_cnt} ent_del={e_cnt} totals={deleted}"
+            )
+
+    return deleted
+
+
+async def _cleanup_generic_workspace(
+    workspace_id: str,
+    *,
+    apply: bool,
+    log: _StepLogger,
+) -> dict[str, Any]:
+    ws_uuid = uuid.UUID(workspace_id)
+    ro_conn = await _connect_pg_readonly()
+    try:
+        rows = await ro_conn.fetch(
+            """
+            SELECT id, name
+            FROM tbl_lightrag_entity
+            WHERE workspace_id = $1
+              AND (
+                  name ILIKE 'Điều %'
+                  OR name ILIKE 'Khoản %'
+                  OR name ILIKE 'Điểm %'
+                  OR name ILIKE 'Viện dẫn %'
+                  OR name ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
+              )
+            """,
+            ws_uuid,
+        )
+        matched = [
+            (r["id"], str(r["name"]))
+            for r in rows
+            if is_generic_legal_structure_name(r["name"])
+        ]
+        entity_ids = [eid for eid, _ in matched]
+        entity_names = list(dict.fromkeys(name for _, name in matched))
+        if entity_ids:
+            rel_count = int(
+                await ro_conn.fetchval(
+                    """
+                    SELECT count(*)
+                    FROM tbl_lightrag_relation
+                    WHERE workspace_id = $1
+                      AND (
+                          source_entity_id = ANY($2::uuid[])
+                          OR target_entity_id = ANY($2::uuid[])
+                      )
+                    """,
+                    ws_uuid,
+                    entity_ids,
+                )
+                or 0
+            )
+        else:
+            rel_count = 0
+    finally:
+        await ro_conn.close()
+
+    sample_names = entity_names[:20]
+    log.log(
+        f"cleanup-generic workspace={workspace_id} apply={apply} "
+        f"generic_entities={len(entity_ids)} touching_relations={rel_count} "
+        f"sample_names={json.dumps(sample_names, ensure_ascii=False)}"
+    )
+    if not apply:
+        return {
+            "workspace_id": workspace_id,
+            "apply": False,
+            "generic_entities": len(entity_ids),
+            "touching_relations": rel_count,
+            "sample_names": sample_names,
+        }
+
+    if entity_ids:
+        milvus_del = await _cleanup_generic_milvus(workspace_id, entity_names, log)
+        neo4j_del = await _cleanup_generic_neo4j(workspace_id, entity_names, log)
+        rw_conn = await _pg()
+        try:
+            pg_del = await _cleanup_generic_pg(rw_conn, workspace_id, entity_ids, log)
+        finally:
+            await rw_conn.close()
+    else:
+        milvus_del = {"legal_relationships": 0, "legal_entities": 0}
+        neo4j_del = {"relationships": 0, "nodes": 0}
+        pg_del = {
+            "tbl_chunk_relation": 0,
+            "tbl_lightrag_relation": 0,
+            "tbl_chunk_entity": 0,
+            "tbl_lightrag_entity": 0,
+        }
+
+    summary = {
+        "workspace_id": workspace_id,
+        "apply": True,
+        "discovered_entities": len(entity_ids),
+        "discovered_relations": rel_count,
+        "deleted": {
+            "milvus": milvus_del,
+            "neo4j": neo4j_del,
+            "pg": pg_del,
+        },
+    }
+    log.log("cleanup-generic COMPLETE: " + json.dumps(summary, ensure_ascii=False))
+    return summary
+
+
+async def cmd_cleanup_generic(args: argparse.Namespace) -> None:
+    log = _StepLogger(None)
+    workspace_ids = list(
+        dict.fromkeys(_validate_workspace_uuid(ws) for ws in args.workspace)
+    )
+    for workspace_id in workspace_ids:
+        await _cleanup_generic_workspace(
+            workspace_id,
+            apply=bool(args.apply),
+            log=log,
+        )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--state-dir", default=DEFAULT_STATE_DIR)
@@ -3170,6 +3501,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_rollout.add_argument("--only", action="append", default=[])
     p_rollout.add_argument("--dry-run", action="store_true")
 
+    p_cleanup = sub.add_parser(
+        "cleanup-generic",
+        help="Remove generic legal-structure KG entities and touching relations from built workspaces",
+    )
+    p_cleanup.add_argument("--workspace", action="append", required=True)
+    p_cleanup.add_argument("--apply", action="store_true")
+
     return parser
 
 
@@ -3187,6 +3525,7 @@ def main(argv: list[str] | None = None) -> None:
         "neo4j-dedupe": cmd_neo4j_dedupe,
         "plan-all": cmd_plan_all,
         "rollout": cmd_rollout,
+        "cleanup-generic": cmd_cleanup_generic,
     }
     asyncio.run(handlers[args.command](args))
 

@@ -15,6 +15,10 @@ from lightrag.legal_document.extraction_mode import (
     classify_chunk_extraction_mode,
     classify_extraction_mode,
 )
+from lightrag.legal_document.generic_names import (
+    drop_generic_legal_structure_items,
+    is_generic_legal_structure_name,
+)
 from lightrag.legal_document.hierarchy import append_legal_hierarchy_results
 from lightrag.legal_document.pipeline import extract_legal_entities
 from lightrag.legal_document.rule_extractor import (
@@ -50,11 +54,13 @@ __all__ = [
     "build_structured_legal_extraction_prompts",
     "classify_chunk_extraction_mode",
     "classify_extraction_mode",
+    "drop_generic_legal_structure_items",
     "extract_html_structure_marker",
     "extract_legal_entities",
     "extract_legal_cross_chunk_relations",
     "extract_legal_rule_entities",
     "extract_legal_rule_kg",
+    "is_generic_legal_structure_name",
     "legal_status_sort_priority",
     "legal_chunking_html",
     "legal_chunking_markdown",

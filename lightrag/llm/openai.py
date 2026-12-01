@@ -1126,6 +1126,12 @@ async def openai_embed(
             if embedding_dim is not None:
                 api_params["dimensions"] = embedding_dim
 
+            # vLLM request priority (lower is served first). Sent only when set, because
+            # vLLM rejects it unless started with --scheduling-policy priority.
+            embedding_priority = os.getenv("EMBEDDING_REQUEST_PRIORITY", "").strip()
+            if embedding_priority:
+                api_params["extra_body"] = {"priority": int(embedding_priority)}
+
             # Make API call
             response = await openai_async_client.embeddings.create(**api_params)
 

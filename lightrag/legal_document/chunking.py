@@ -55,7 +55,7 @@ _HTML_ARTICLE_ID_RE = re.compile(
 )
 
 _TEXT_PART_RE = re.compile(
-    r"^Phần\s+(?:thứ\s+)?([IVXLCDM0-9a-zA-ZÀ-ỹ]+)(?:[.:\s].*)?$",
+    r"^Phần\s+(thứ\s+[^\s.:]+|[IVXLCDM]+|\d+)(?:[.:\s].*)?$",
     re.IGNORECASE | re.DOTALL,
 )
 _TEXT_CHAPTER_RE = re.compile(
@@ -161,6 +161,8 @@ def extract_html_structure_marker(
         'appendix', 'part', 'chapter', 'section', 'article', or None if no
         structural marker.
     """
+    if getattr(block, "name", None) == "table":
+        return None, "", False, ""
     for raw_id in _collect_element_anchor_ids(block):
         for level, pattern in (
             ("appendix", _HTML_APPENDIX_ID_RE),
@@ -276,7 +278,11 @@ def build_html_structure_index(html_content: str) -> dict[str, Any]:
             and bool(_TEXT_APPENDIX_RE.match(text))
         )
         is_part = (level == "part") or (
-            not has_part_ids and not level and bool(_TEXT_PART_RE.match(text))
+            not has_part_ids
+            and not level
+            and block.name != "table"
+            and len(text) <= 200
+            and bool(_TEXT_PART_RE.match(text))
         )
         is_chapter = (level == "chapter") or (
             not has_chapter_ids and not level and bool(_TEXT_CHAPTER_RE.match(text))
@@ -1469,7 +1475,9 @@ def legal_chunking_html(
             continue
 
         part_match = (
-            None if (has_part_ids or level) else _TEXT_PART_RE.match(text)
+            None
+            if (has_part_ids or level or block.name == "table" or len(text) > 200)
+            else _TEXT_PART_RE.match(text)
         )
         if level == "part" or part_match:
             flush_current_article()

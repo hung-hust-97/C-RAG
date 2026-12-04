@@ -3,6 +3,7 @@ import logging
 import signal
 import time
 from aiokafka import AIOKafkaConsumer, AIOKafkaProducer
+from pydantic import ValidationError
 from kafka_worker.config import (
     KAFKA_BOOTSTRAP_SERVERS,
     KAFKA_GROUP_ID,
@@ -28,6 +29,15 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(level
 logger = logging.getLogger(__name__)
 
 TERMINAL_STATUSES = {"PROCESSED", "COMPLETED", "FAILED", "DUPLICATED"}
+
+
+def _deserialize_kms_event(raw: bytes) -> KmsEvent | None:
+    """Return None for malformed events so one bad message cannot stop the consumer."""
+    try:
+        return KmsEvent.model_validate_json(raw.decode("utf-8"))
+    except (ValidationError, UnicodeDecodeError) as e:
+        logger.error(f"Skipping malformed KMS event: {e}; payload={raw[:500]!r}")
+        return None
 
 
 def _normalize_status(status) -> str:
@@ -128,7 +138,7 @@ class IngressAdapter:
             bootstrap_servers=KAFKA_BOOTSTRAP_SERVERS,
             group_id=f"{KAFKA_GROUP_ID}_ingress",
             auto_offset_reset="earliest",
-            value_deserializer=lambda x: KmsEvent.model_validate_json(x.decode("utf-8"))
+            value_deserializer=_deserialize_kms_event
         )
         await self.consumer.start()
         
@@ -139,6 +149,8 @@ class IngressAdapter:
             async for msg in self.consumer:
                 if not self.running:
                     break
+                if msg.value is None:
+                    continue
                 await self.process_message(msg.topic, msg.value)
         except Exception as e:
             logger.error(f"Error in ingress consumer loop: {e}")

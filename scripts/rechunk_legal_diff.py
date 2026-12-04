@@ -13,8 +13,10 @@ import argparse
 import asyncio
 import json
 import logging
+import os
 import sys
 import time
+from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Mapping
@@ -122,6 +124,29 @@ def _normalize_parent_section(value: Any) -> str | None:
         return None
     text = str(value).strip()
     return text or None
+
+
+def split_shared_owned(
+    added: Iterable[str],
+    owners: Mapping[str, int | None],
+    doc_id: int,
+) -> tuple[list[str], list[str]]:
+    """Partition newly-produced chunk ids into (to_write, shared_owned).
+
+    Rows owned by another legal document (non-NULL owner != doc_id) are excluded
+    from writes so one document never overwrites another owner's Milvus metadata.
+    Detached rows (owner is None) and absent rows are returned in to_write.
+    """
+    normalized_owners = {_normalize_chunk_id(k): v for k, v in owners.items()}
+    to_write: list[str] = []
+    shared_owned: list[str] = []
+    for cid in added:
+        owner = normalized_owners.get(_normalize_chunk_id(cid))
+        if owner is not None and int(owner) != int(doc_id):
+            shared_owned.append(cid)
+        else:
+            to_write.append(cid)
+    return to_write, shared_owned
 
 
 def classify_chunk_diff(
@@ -349,6 +374,7 @@ async def run_diff(args: argparse.Namespace) -> None:
     unchanged_docs = 0
     failed_docs = 0
     total_added = 0
+    total_shared_owned = 0
     total_stale = 0
     total_kept_changed = 0
     run_start = time.time()
@@ -375,9 +401,28 @@ async def run_diff(args: argparse.Namespace) -> None:
                 )
                 diff = classify_chunk_diff(old_rows, new_chunks)
 
-                if diff.has_changes:
+                if diff.added:
+                    owner_rows = await conn.fetch(
+                        "SELECT id::text, legal_document_id "
+                        "FROM tbl_lightrag_document_chunk "
+                        "WHERE id = ANY($1::uuid[])",
+                        [cid.removeprefix("chunk-") for cid in diff.added],
+                    )
+                    owners = {
+                        row["id"]: row["legal_document_id"] for row in owner_rows
+                    }
+                    added_to_write, shared_owned = split_shared_owned(
+                        diff.added, owners, doc_id
+                    )
+                else:
+                    added_to_write, shared_owned = [], []
+
+                total_shared_owned += len(shared_owned)
+                has_writes = bool(added_to_write or diff.kept_changed or diff.stale)
+
+                if has_writes:
                     changed_docs += 1
-                    total_added += len(diff.added)
+                    total_added += len(added_to_write)
                     total_stale += len(diff.stale)
                     total_kept_changed += len(diff.kept_changed)
 
@@ -386,10 +431,17 @@ async def run_diff(args: argparse.Namespace) -> None:
                         await real_rag.initialize_storages(
                             profile=StageName.CHUNK_EMBEDDING
                         )
-                        upsert_ids = diff.added + diff.kept_changed
+                        upsert_ids = added_to_write + diff.kept_changed
                         if upsert_ids:
                             await real_rag.text_chunks.upsert(
                                 {cid: new_chunks[cid] for cid in upsert_ids}
+                            )
+                            await conn.execute(
+                                "UPDATE tbl_lightrag_document_chunk "
+                                "SET legal_document_id = $1, update_time = NOW() "
+                                "WHERE id = ANY($2::uuid[]) AND legal_document_id IS NULL",
+                                doc_id,
+                                [cid.removeprefix("chunk-") for cid in upsert_ids],
                             )
                             texts = [
                                 clean_for_embedding(new_chunks[cid]["content"])
@@ -436,7 +488,8 @@ async def run_diff(args: argparse.Namespace) -> None:
                     "workspace_id": doc["workspace_id"],
                     "old": len(old_rows),
                     "new": len(new_chunks),
-                    "added": len(diff.added),
+                    "added": len(added_to_write),
+                    "shared_owned": len(shared_owned),
                     "stale": len(diff.stale),
                     "kept_changed": len(diff.kept_changed),
                     "unchanged": len(diff.unchanged),
@@ -444,9 +497,9 @@ async def run_diff(args: argparse.Namespace) -> None:
                 }
                 with changes_file.open("a", encoding="utf-8") as fh:
                     fh.write(json.dumps(record, ensure_ascii=False) + "\n")
-                if diff.added:
+                if added_to_write:
                     with added_file.open("a", encoding="utf-8") as fh:
-                        for cid in diff.added:
+                        for cid in added_to_write:
                             fh.write(
                                 json.dumps(
                                     {
@@ -469,7 +522,8 @@ async def run_diff(args: argparse.Namespace) -> None:
                     print(
                         f"progress={processed}/{len(todo)} docs_per_s={processed / elapsed:.2f} "
                         f"changed={changed_docs} unchanged={unchanged_docs} failed={failed_docs} "
-                        f"added={total_added} stale={total_stale} kept_changed={total_kept_changed}",
+                        f"added={total_added} shared_owned={total_shared_owned} "
+                        f"stale={total_stale} kept_changed={total_kept_changed}",
                         flush=True,
                     )
             except Exception as exc:
@@ -485,10 +539,211 @@ async def run_diff(args: argparse.Namespace) -> None:
     print(
         f"RUN DONE tag={args.tag} dry_run={args.dry_run} processed={processed} "
         f"changed={changed_docs} unchanged={unchanged_docs} failed={failed_docs} "
-        f"added={total_added} stale={total_stale} kept_changed={total_kept_changed} "
+        f"added={total_added} shared_owned={total_shared_owned} "
+        f"stale={total_stale} kept_changed={total_kept_changed} "
         f"secs={elapsed:.1f} docs_per_s={processed / elapsed:.2f}",
         flush=True,
     )
+
+
+def _detect_vector_field(milvus_client: Any, collection_name: str) -> str:
+    desc = milvus_client.describe_collection(collection_name)
+    for field in desc.get("fields", []):
+        ftype = str(field.get("type", "")).upper()
+        fname = str(field.get("name", ""))
+        if "VECTOR" in ftype or fname in ("vector", "embedding"):
+            return fname
+    return "vector"
+
+
+async def repair_shared(args: argparse.Namespace) -> None:
+    state_dir = Path(args.state_dir)
+    added_file = state_dir / "added_chunks.jsonl"
+    if not added_file.exists():
+        raise FileNotFoundError(f"Missing added_chunks.jsonl in {state_dir}")
+
+    entries: list[dict[str, Any]] = []
+    for line in added_file.read_text(encoding="utf-8").splitlines():
+        raw = line.strip()
+        if raw:
+            entries.append(json.loads(raw))
+
+    if not entries:
+        print(f"REPAIR DONE dry_run={args.dry_run} entries=0 mismatched=0", flush=True)
+        return
+
+    conn = await _pg()
+    context = _CaptureContext()
+    milvus_client = _milvus()
+
+    try:
+        unique_bare_ids = sorted(
+            {_normalize_chunk_id(e["chunk_id"]).removeprefix("chunk-") for e in entries}
+        )
+        pg_owners: dict[str, int | None] = {}
+        for start in range(0, len(unique_bare_ids), 5000):
+            batch_ids = unique_bare_ids[start : start + 5000]
+            rows = await conn.fetch(
+                "SELECT id::text, legal_document_id "
+                "FROM tbl_lightrag_document_chunk "
+                "WHERE id = ANY($1::uuid[])",
+                batch_ids,
+            )
+            for r in rows:
+                pg_owners[_normalize_chunk_id(r["id"])] = r["legal_document_id"]
+
+        # Map each mismatched chunk id to (rechunked_doc_id, pg_owner_doc_id).
+        mismatched_by_owner: dict[int, list[tuple[str, int]]] = defaultdict(list)
+        mismatched_keys: set[tuple[int, str]] = set()
+        seen_cids: set[str] = set()
+        for e in entries:
+            cid = _normalize_chunk_id(e["chunk_id"])
+            rec_doc_id = int(e["doc_id"])
+            owner_doc_id = pg_owners.get(cid)
+            if owner_doc_id is not None and int(owner_doc_id) != rec_doc_id:
+                mismatched_keys.add((rec_doc_id, cid))
+                if cid not in seen_cids:
+                    seen_cids.add(cid)
+                    mismatched_by_owner[int(owner_doc_id)].append((cid, rec_doc_id))
+
+        total_mismatched = len(seen_cids)
+        print(
+            f"REPAIR START state_dir={state_dir} dry_run={args.dry_run} "
+            f"entries={len(entries)} mismatched={total_mismatched} "
+            f"owner_docs={len(mismatched_by_owner)}",
+            flush=True,
+        )
+        if total_mismatched == 0:
+            print(
+                f"REPAIR DONE dry_run={args.dry_run} mismatched=0 repaired=0 "
+                f"skipped=0 removed_from_added=0",
+                flush=True,
+            )
+            return
+
+        vector_field = _detect_vector_field(milvus_client, SOURCE_COLLECTION)
+        all_mismatched_cids = sorted(seen_cids)
+        milvus_by_id: dict[str, dict[str, Any]] = {}
+        for start in range(0, len(all_mismatched_cids), 200):
+            batch_cids = all_mismatched_cids[start : start + 200]
+            expr = "id in [" + ", ".join(f'"{c}"' for c in batch_cids) + "]"
+            mrows = await asyncio.to_thread(
+                milvus_client.query,
+                collection_name=SOURCE_COLLECTION,
+                filter=expr,
+                output_fields=["id", "workspace_id", vector_field],
+            )
+            for mr in mrows:
+                milvus_by_id[str(mr["id"])] = mr
+
+        rows_to_upsert: list[dict[str, Any]] = []
+        repaired = 0
+        skipped = 0
+        now = int(time.time())
+
+        for owner_doc_id, items in sorted(mismatched_by_owner.items()):
+            owner_row = await conn.fetchrow(DOC_SELECT_SQL, owner_doc_id)
+            if owner_row is None:
+                logger.warning(
+                    "Owner doc not found in PG owner_doc=%s chunks=%s; skipping",
+                    owner_doc_id,
+                    len(items),
+                )
+                skipped += len(items)
+                continue
+            owner_doc = dict(owner_row)
+            if not owner_doc.get("content_path") or not owner_doc.get("workspace_id"):
+                logger.warning(
+                    "Owner doc missing content_path or workspace_id owner_doc=%s; skipping",
+                    owner_doc_id,
+                )
+                skipped += len(items)
+                continue
+
+            owner_chunks = await capture_chunks(context, owner_doc, "repair-shared")
+            real_rag = context._rags[owner_doc["workspace_id"]]
+            vdb = real_rag.chunks_vdb
+            owner_milvus_workspace = vdb.workspace
+            meta_fields = set(vdb.meta_fields)
+
+            for cid, rechunked_doc_id in items:
+                owner_chunk = owner_chunks.get(cid)
+                if owner_chunk is None:
+                    logger.warning(
+                        "Owner doc no longer produces chunk=%s owner_doc=%s rechunked_doc=%s; skipping",
+                        cid,
+                        owner_doc_id,
+                        rechunked_doc_id,
+                    )
+                    skipped += 1
+                    continue
+                existing = milvus_by_id.get(cid)
+                if not existing or existing.get(vector_field) is None:
+                    logger.warning(
+                        "Existing Milvus vector missing for chunk=%s owner_doc=%s; skipping",
+                        cid,
+                        owner_doc_id,
+                    )
+                    skipped += 1
+                    continue
+
+                ws_before = existing.get("workspace_id")
+                ws_after = owner_milvus_workspace
+                print(
+                    f"chunk={cid} rechunked_doc={rechunked_doc_id} "
+                    f"owner_doc={owner_doc_id} workspace={ws_before} -> {ws_after}",
+                    flush=True,
+                )
+                rows_to_upsert.append(
+                    build_milvus_row(
+                        cid,
+                        owner_chunk,
+                        owner_milvus_workspace,
+                        meta_fields,
+                        list(existing[vector_field]),
+                        now,
+                    )
+                )
+                repaired += 1
+
+        if not args.dry_run:
+            for row_batch in slice_rows_by_json_bytes(
+                rows_to_upsert, MAX_MILVUS_UPSERT_BYTES
+            ):
+                await asyncio.to_thread(
+                    milvus_client.upsert,
+                    collection_name=SOURCE_COLLECTION,
+                    data=row_batch,
+                )
+            kept_entries = [
+                e
+                for e in entries
+                if (int(e["doc_id"]), _normalize_chunk_id(e["chunk_id"]))
+                not in mismatched_keys
+            ]
+            tmp_file = added_file.with_suffix(".jsonl.tmp")
+            tmp_file.write_text(
+                "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in kept_entries),
+                encoding="utf-8",
+            )
+            os.replace(tmp_file, added_file)
+            removed_count = len(entries) - len(kept_entries)
+        else:
+            removed_count = sum(
+                1
+                for e in entries
+                if (int(e["doc_id"]), _normalize_chunk_id(e["chunk_id"]))
+                in mismatched_keys
+            )
+
+        print(
+            f"REPAIR DONE dry_run={args.dry_run} mismatched={total_mismatched} "
+            f"repaired={repaired} skipped={skipped} removed_from_added={removed_count}",
+            flush=True,
+        )
+    finally:
+        await conn.close()
+        await close_cached_rag_instances()
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -535,6 +790,21 @@ def build_parser() -> argparse.ArgumentParser:
         default=200,
         help="Milliseconds to sleep between embedding batches (default: 200)",
     )
+
+    p_repair = sub.add_parser(
+        "repair-shared",
+        help="Restore Milvus metadata for shared chunks owned by another PG doc",
+    )
+    p_repair.add_argument(
+        "--state-dir",
+        required=True,
+        help="State directory containing added_chunks.jsonl",
+    )
+    p_repair.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Show planned Milvus repairs without writing Milvus or rewriting added_chunks.jsonl",
+    )
     return parser
 
 
@@ -548,6 +818,8 @@ def main() -> None:
         asyncio.run(select_candidates(args))
     elif args.command == "run":
         asyncio.run(run_diff(args))
+    elif args.command == "repair-shared":
+        asyncio.run(repair_shared(args))
 
 
 if __name__ == "__main__":

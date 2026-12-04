@@ -44,6 +44,7 @@ def strip_presentational_markup(soup: BeautifulSoup) -> BeautifulSoup:
             text.replace_with(collapsed)
     return soup
 
+_HTML_APPENDIX_ID_RE = re.compile(r"^chuong_pl_(\d+)(_name)?$", re.IGNORECASE)
 _HTML_PART_ID_RE = re.compile(r"^phan_([a-z0-9]+)(_name)?$", re.IGNORECASE)
 _HTML_CHAPTER_ID_RE = re.compile(r"^chuong_([ivxlcdm0-9]+)(_name)?$", re.IGNORECASE)
 _HTML_SECTION_ID_RE = re.compile(
@@ -66,6 +67,9 @@ _TEXT_SECTION_RE = re.compile(
 )
 _TEXT_ARTICLE_RE = re.compile(
     r"^Điều\s+(\d+[a-z]?)(?:[.:\s].*)?$", re.IGNORECASE | re.DOTALL
+)
+_TEXT_APPENDIX_RE = re.compile(
+    r"^PHỤ LỤC(?:\s+([IVXLCDM]+|\d+|[A-Z]))?(?:[.:\s].*)?$", re.DOTALL
 )
 
 
@@ -139,10 +143,12 @@ def extract_html_structure_marker(
 
     Returns:
         Tuple of (level, index, is_name_block, raw_id) where level is one of
-        'part', 'chapter', 'section', 'article', or None if no structural marker.
+        'appendix', 'part', 'chapter', 'section', 'article', or None if no
+        structural marker.
     """
     for raw_id in _collect_element_anchor_ids(block):
         for level, pattern in (
+            ("appendix", _HTML_APPENDIX_ID_RE),
             ("article", _HTML_ARTICLE_ID_RE),
             ("chapter", _HTML_CHAPTER_ID_RE),
             ("section", _HTML_SECTION_ID_RE),
@@ -172,6 +178,7 @@ def build_html_structure_index(html_content: str) -> dict[str, Any]:
     soup = BeautifulSoup(html_content or "", "html.parser")
     blocks = _extract_html_blocks(soup)
 
+    has_appendix_ids = False
     has_part_ids = False
     has_chapter_ids = False
     has_section_ids = False
@@ -180,7 +187,9 @@ def build_html_structure_index(html_content: str) -> dict[str, Any]:
         level, _, is_name, _ = extract_html_structure_marker(block)
         if is_name or not level:
             continue
-        if level == "part":
+        if level == "appendix":
+            has_appendix_ids = True
+        elif level == "part":
             has_part_ids = True
         elif level == "chapter":
             has_chapter_ids = True
@@ -211,7 +220,9 @@ def build_html_structure_index(html_content: str) -> dict[str, Any]:
         anchor_ids = _collect_element_anchor_ids(block)
 
         if is_name:
-            if level == "part" and current_part:
+            if level == "appendix" and current_chapter:
+                current_chapter = _merge_heading_name(current_chapter, text)
+            elif level == "part" and current_part:
                 current_part = _merge_heading_name(current_part, text)
             elif level == "chapter" and current_chapter:
                 current_chapter = _merge_heading_name(current_chapter, text)
@@ -240,6 +251,13 @@ def build_html_structure_index(html_content: str) -> dict[str, Any]:
             _record_current_anchors(anchor_ids, parent_sec)
             continue
 
+        is_appendix = (level == "appendix") or (
+            not has_appendix_ids
+            and not level
+            and block.name != "table"
+            and len(text) <= 200
+            and bool(_TEXT_APPENDIX_RE.match(text))
+        )
         is_part = (level == "part") or (
             not has_part_ids and not level and bool(_TEXT_PART_RE.match(text))
         )
@@ -253,7 +271,14 @@ def build_html_structure_index(html_content: str) -> dict[str, Any]:
             not has_article_ids and not level and bool(_TEXT_ARTICLE_RE.match(text))
         )
 
-        if is_part:
+        if is_appendix:
+            current_part = ""
+            current_chapter = text
+            current_section = ""
+            current_article = ""
+            current_article_num = ""
+            current_article_anchor_ids = []
+        elif is_part:
             current_part = text
             current_chapter = ""
             current_section = ""
@@ -976,6 +1001,7 @@ def legal_chunking_html(
     # Document-level hybrid detection: if HTML already carries dieu_* (or
     # phan_/chuong_/muc_) anchor IDs/names, split that level strictly by those
     # HTML markers to avoid false splits on cross-reference paragraphs.
+    has_appendix_ids = False
     has_part_ids = False
     has_chapter_ids = False
     has_section_ids = False
@@ -984,7 +1010,9 @@ def legal_chunking_html(
         level, _, is_name, _ = extract_html_structure_marker(block)
         if is_name or not level:
             continue
-        if level == "part":
+        if level == "appendix":
+            has_appendix_ids = True
+        elif level == "part":
             has_part_ids = True
         elif level == "chapter":
             has_chapter_ids = True
@@ -1381,6 +1409,9 @@ def legal_chunking_html(
         level, idx, is_name, _ = extract_html_structure_marker(block)
 
         if is_name:
+            if level == "appendix" and current_chapter:
+                current_chapter = _merge_heading_name(current_chapter, text)
+                continue
             if level == "part" and current_part:
                 current_part = _merge_heading_name(current_part, text)
                 continue
@@ -1397,6 +1428,26 @@ def legal_chunking_html(
                 current_article_header_blocks.append(block)
                 current_article_blocks.append(block)
                 continue
+
+        appendix_match = (
+            None
+            if (
+                has_appendix_ids
+                or level
+                or block.name == "table"
+                or len(text) > 200
+            )
+            else _TEXT_APPENDIX_RE.match(text)
+        )
+        if level == "appendix" or appendix_match:
+            flush_current_article()
+            current_part = ""
+            current_chapter = text
+            current_section = ""
+            current_article = ""
+            current_chapter_anchor = None
+            current_article_anchor = None
+            continue
 
         part_match = (
             None if (has_part_ids or level) else _TEXT_PART_RE.match(text)

@@ -1954,10 +1954,18 @@ def _as_bool_flag(val: Any) -> bool:
 
 
 async def _fetch_neo4j_kg_for_chunks(
-    workspace_id: str, chunk_id_tokens: list[str]
+    workspace_id: str,
+    chunk_id_tokens: list[str],
+    doc_node_ids: list[str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Read the KG of the given chunks from Neo4j.
+
+    Document-to-document edges (hierarchy.py) carry an empty source_id, so they are
+    matched by their document endpoint (doc_node_ids) instead of by chunk id.
+    """
     if not chunk_id_tokens:
         return [], []
+    doc_node_ids = list(doc_node_ids or [])
     label = _escape_neo4j_label(workspace_id)
     driver, db_name = await _open_neo4j()
     entities: list[dict[str, Any]] = []
@@ -1990,6 +1998,8 @@ async def _fetch_neo4j_kg_for_chunks(
                 f"""
                 MATCH (s:`{label}`)-[r:DIRECTED]->(t:`{label}`)
                 WHERE ANY(cid IN split(coalesce(r.source_id, ''), $sep) WHERE cid IN $chunk_ids)
+                   OR (coalesce(r.source_id, '') = ''
+                       AND (s.entity_id IN $doc_node_ids OR t.entity_id IN $doc_node_ids))
                 RETURN s.entity_id AS src_id,
                        t.entity_id AS tgt_id,
                        coalesce(r.keywords, 'UNKNOWN') AS keywords,
@@ -1998,6 +2008,7 @@ async def _fetch_neo4j_kg_for_chunks(
                 """,
                 sep=GRAPH_FIELD_SEP,
                 chunk_ids=chunk_id_tokens,
+                doc_node_ids=doc_node_ids,
             )
             async for rec in edge_res:
                 src_id = rec["src_id"]
@@ -2057,8 +2068,15 @@ async def cmd_pg_resync(args: argparse.Namespace) -> None:
             if not cid.startswith("chunk-"):
                 chunk_id_tokens.append(f"chunk-{cid}")
 
+        doc_rows = await conn.fetch(
+            "SELECT id, tvpl_key FROM tbl_legal_document WHERE id = ANY($1::int[])",
+            doc_ids,
+        )
+        # Same node naming as hierarchy.append_legal_hierarchy_results.
+        doc_node_ids = [r["tvpl_key"] or f"doc_{r['id']}" for r in doc_rows]
+
         entities, relations = await _fetch_neo4j_kg_for_chunks(
-            workspace_id, chunk_id_tokens
+            workspace_id, chunk_id_tokens, doc_node_ids
         )
         (
             entity_insert_data,

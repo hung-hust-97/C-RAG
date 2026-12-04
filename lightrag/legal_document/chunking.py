@@ -93,6 +93,21 @@ def _merge_heading_name(base_text: str, name_text: str) -> str:
     return f"{base}. {name}"
 
 
+_MAX_ARTICLE_HEADING_CHARS = 200
+
+
+def _cap_heading(text: str, max_chars: int = _MAX_ARTICLE_HEADING_CHARS) -> str:
+    """Shorten an over-long structural heading at a word boundary, ending with an ellipsis."""
+    text = _normalize_heading_text(text)
+    if len(text) <= max_chars:
+        return text
+    cut = text[:max_chars].rstrip()
+    space = cut.rfind(" ")
+    if space >= max_chars // 2:
+        cut = cut[:space].rstrip()
+    return cut.rstrip(" ,;:.-–—") + "…"
+
+
 def build_parent_section(
     *,
     part: str = "",
@@ -229,7 +244,9 @@ def build_html_structure_index(html_content: str) -> dict[str, Any]:
             elif level == "section" and current_section:
                 current_section = _merge_heading_name(current_section, text)
             elif level == "article" and current_article:
-                current_article = _merge_heading_name(current_article, text)
+                current_article = _cap_heading(
+                    _merge_heading_name(current_article, text)
+                )
                 parent_sec = build_parent_section(
                     part=current_part,
                     chapter=current_chapter,
@@ -297,7 +314,7 @@ def build_html_structure_index(html_content: str) -> dict[str, Any]:
             current_article_num = ""
             current_article_anchor_ids = []
         elif is_article:
-            current_article = text
+            current_article = _cap_heading(text)
             if level == "article" and idx:
                 current_article_num = idx.split("_", 1)[0].lower()
             else:
@@ -1422,7 +1439,9 @@ def legal_chunking_html(
                 current_section = _merge_heading_name(current_section, text)
                 continue
             if level == "article" and current_article:
-                current_article = _merge_heading_name(current_article, text)
+                current_article = _cap_heading(
+                    _merge_heading_name(current_article, text)
+                )
                 if current_article_anchor is not None:
                     current_article_anchor["text"] = current_article[:160]
                 current_article_header_blocks.append(block)
@@ -1500,7 +1519,7 @@ def legal_chunking_html(
             current_article_anchor = check_missing_id_log(
                 block, "Điều", article_idx
             )
-            current_article = text
+            current_article = _cap_heading(text)
             current_article_header_blocks = [block]
             current_article_blocks = [block]
             continue

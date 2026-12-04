@@ -3343,25 +3343,26 @@ async def _cleanup_generic_workspace(
         ]
         entity_ids = [eid for eid, _ in matched]
         entity_names = list(dict.fromkeys(name for _, name in matched))
-        if entity_ids:
-            rel_count = int(
+        rel_count = 0
+        for off in range(0, len(entity_ids), WIPE_BATCH_SIZE):
+            ent_batch = entity_ids[off : off + WIPE_BATCH_SIZE]
+            rel_count += int(
                 await ro_conn.fetchval(
                     """
                     SELECT count(*)
-                    FROM tbl_lightrag_relation
-                    WHERE workspace_id = $1
-                      AND (
-                          source_entity_id = ANY($2::uuid[])
-                          OR target_entity_id = ANY($2::uuid[])
-                      )
+                    FROM (
+                        SELECT id FROM tbl_lightrag_relation
+                        WHERE workspace_id = $1 AND source_entity_id = ANY($2::uuid[])
+                        UNION
+                        SELECT id FROM tbl_lightrag_relation
+                        WHERE workspace_id = $1 AND target_entity_id = ANY($2::uuid[])
+                    ) touching
                     """,
                     ws_uuid,
-                    entity_ids,
+                    ent_batch,
                 )
                 or 0
             )
-        else:
-            rel_count = 0
     finally:
         await ro_conn.close()
 

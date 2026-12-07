@@ -1,10 +1,40 @@
 from __future__ import annotations
 
 from collections import defaultdict
+import hashlib
+import re
 from typing import Any, Iterable
 
 from lightrag.constants import GRAPH_FIELD_SEP
 from lightrag.utils import logger
+
+
+
+MAX_STRUCTURE_SEGMENT_BYTES = 160
+MAX_STRUCTURE_NODE_BYTES = 480
+_WHITESPACE_RE = re.compile(r"\s+")
+
+
+def _cap_utf8_bytes(value: str, max_bytes: int) -> str:
+    """Truncate text to at most max_bytes UTF-8 bytes with a deterministic hash suffix."""
+    cleaned = _WHITESPACE_RE.sub(" ", str(value or "")).strip()
+    if len(cleaned.encode("utf-8")) <= max_bytes:
+        return cleaned
+    digest = hashlib.sha1(cleaned.encode("utf-8")).hexdigest()[:8]
+    suffix = f"~{digest}"
+    budget = max(1, max_bytes - len(suffix.encode("utf-8")))
+    encoded = cleaned.encode("utf-8")[:budget]
+    prefix = encoded.decode("utf-8", errors="ignore").rstrip()
+    return f"{prefix}{suffix}"
+
+
+def _build_structural_node_name(parent: str, segment: Any) -> str:
+    """Build a Milvus-safe (<512 bytes) hierarchy node name without altering normal headings."""
+    norm_seg = _cap_utf8_bytes(str(segment or ""), MAX_STRUCTURE_SEGMENT_BYTES)
+    candidate = f"{parent}#{norm_seg}"
+    if len(candidate.encode("utf-8")) <= MAX_STRUCTURE_NODE_BYTES:
+        return candidate
+    return _cap_utf8_bytes(candidate, MAX_STRUCTURE_NODE_BYTES)
 
 
 def _row_value(row: Any, key: str, default: Any = None) -> Any:
@@ -191,6 +221,7 @@ async def append_legal_hierarchy_results(
     if not tvpl_key:
         logger.warning(f"tvpl_key not found for legal_document_id {legal_document_id}")
         tvpl_key = f"doc_{legal_document_id}"
+    tvpl_key = _cap_utf8_bytes(tvpl_key, MAX_STRUCTURE_NODE_BYTES)
 
     legal_extra = {
         "legal_document_id": str(legal_document_id),
@@ -213,8 +244,14 @@ async def append_legal_hierarchy_results(
         main_doc_id = _row_value(rel, "main_doc_id")
         related_doc_id = _row_value(rel, "related_doc_id")
         rel_type = _row_value(rel, "relation_type", "RELATES_TO")
-        main_tvpl = _row_value(rel, "main_tvpl_key") or f"doc_{main_doc_id}"
-        related_tvpl = _row_value(rel, "related_tvpl_key") or f"doc_{related_doc_id}"
+        main_tvpl = _cap_utf8_bytes(
+            _row_value(rel, "main_tvpl_key") or f"doc_{main_doc_id}",
+            MAX_STRUCTURE_NODE_BYTES,
+        )
+        related_tvpl = _cap_utf8_bytes(
+            _row_value(rel, "related_tvpl_key") or f"doc_{related_doc_id}",
+            MAX_STRUCTURE_NODE_BYTES,
+        )
 
         for tkey in (main_tvpl, related_tvpl):
             if tkey not in created_nodes:
@@ -256,7 +293,7 @@ async def append_legal_hierarchy_results(
             context_value = context.get(context_key, "")
             if not context_value:
                 continue
-            node_name = f"{current_parent}#{context_value}"
+            node_name = _build_structural_node_name(current_parent, context_value)
             _append_unique_structure_node(
                 nodes=hierarchy_nodes,
                 edges=hierarchy_edges,
@@ -298,8 +335,10 @@ async def append_legal_hierarchy_results(
                 for context_key in ("chapter", "article", "clauses", "points"):
                     context_value = context.get(context_key, "")
                     if context_value:
-                        current_path = f"{current_path}#{context_value}"
+                        current_path = _build_structural_node_name(current_path, context_value)
                         structural_paths[context_value] = current_path
+                        norm_val = _cap_utf8_bytes(context_value, MAX_STRUCTURE_SEGMENT_BYTES)
+                        structural_paths[norm_val] = current_path
 
                 if entity_name in structural_paths:
                     structural_node = structural_paths[entity_name]

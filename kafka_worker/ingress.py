@@ -29,6 +29,9 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(level
 logger = logging.getLogger(__name__)
 
 TERMINAL_STATUSES = {"PROCESSED", "COMPLETED", "FAILED", "DUPLICATED"}
+# KMS can publish the same dispatch more than once a few seconds apart; reusing the fresh run_id for that
+# window lets the coordinator drop the copy instead of running the document twice.
+FRESH_RUN_REUSE_SECONDS = 600
 
 
 def _deserialize_kms_event(raw: bytes) -> KmsEvent | None:
@@ -98,6 +101,7 @@ class IngressAdapter:
         self.partition_allocator = create_partition_allocator_from_env()
         self.coordinator = create_coordinator_from_env()
         self.running = False
+        self._recent_fresh_runs: dict[tuple[str, str], tuple[str, float]] = {}
         self.mapping = {
             KMS_EXTRACTING_TOPIC: (StageName.EXTRACTION, "general", PIPELINE_GENERAL_EXTRACTION_TOPIC),
             KMS_EXTRACTING_LEGAL_TOPIC: (StageName.EXTRACTION, "legal", PIPELINE_LEGAL_EXTRACTION_TOPIC),
@@ -114,6 +118,19 @@ class IngressAdapter:
                 "legal": PIPELINE_LEGAL_CHUNKING_TOPIC,
             },
         }
+
+    def _fresh_run_id(self, doc_id: str, stage_name: StageName) -> str:
+        now = time.time()
+        key = (doc_id, stage_name.value)
+        recent = self._recent_fresh_runs.get(key)
+        if recent and now - recent[1] < FRESH_RUN_REUSE_SECONDS:
+            return recent[0]
+        self._recent_fresh_runs = {
+            k: v for k, v in self._recent_fresh_runs.items() if now - v[1] < FRESH_RUN_REUSE_SECONDS
+        }
+        run_id = f"{doc_id}-rechunk-{int(now)}"
+        self._recent_fresh_runs[key] = (run_id, now)
+        return run_id
 
     async def _run_already_did(self, run_id: str, stage_name: StageName) -> bool:
         """True when run_id already finalized or already completed the stage KMS is dispatching."""
@@ -199,7 +216,7 @@ class IngressAdapter:
         fresh_run = terminal or redispatched
         # A changed document that C-RAG already finished needs a fresh run: run_id == doc_id would hit the
         # completed stage rows; scripts/rechunk_legal_documents.py uses the same convention.
-        run_id = f"{doc_id}-rechunk-{int(time.time())}" if fresh_run else doc_id
+        run_id = self._fresh_run_id(doc_id, stage_name) if fresh_run else doc_id
 
         logger.info(f"Ingress mapping: {topic} -> {out_topic} (doc_id={doc_id} run_id={run_id})")
 

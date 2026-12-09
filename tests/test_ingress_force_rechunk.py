@@ -232,3 +232,21 @@ def test_first_extraction_of_partially_run_doc_keeps_doc_id_run(monkeypatch):
     pipeline_event = publish_mock.await_args.args[3]
     assert pipeline_event.run_id == "42"
     assert pipeline_event.metadata["force_rechunk"] is False
+
+
+def test_duplicate_kms_dispatch_reuses_fresh_run(monkeypatch):
+    # KMS may publish the same dispatch twice a few seconds apart; both copies must share one run_id
+    # so the coordinator processes the document once.
+    adapter = _make_adapter(monkeypatch, run_finalized=True)
+    monkeypatch.setattr(ingress, "is_terminal_status", AsyncMock(return_value=False))
+    publish_mock = AsyncMock()
+    monkeypatch.setattr(ingress, "publish_pipeline_event", publish_mock)
+    clock = iter([1000.0, 1004.0, 1000.0 + ingress.FRESH_RUN_REUSE_SECONDS + 5])
+    monkeypatch.setattr(ingress.time, "time", lambda: next(clock))
+
+    for _ in range(3):
+        asyncio.run(adapter.process_message("kms.doc.legal.chunking", _legal_event(status="CHUNKING", forceRechunk=True)))
+
+    run_ids = [call.args[3].run_id for call in publish_mock.await_args_list]
+    assert run_ids[0] == run_ids[1] == "42-rechunk-1000"
+    assert run_ids[2] == f"42-rechunk-{int(1000.0 + ingress.FRESH_RUN_REUSE_SECONDS + 5)}"

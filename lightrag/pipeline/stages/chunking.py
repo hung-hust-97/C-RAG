@@ -492,7 +492,9 @@ async def run_chunking_stage(event: PipelineStageEvent, context: Any) -> StageRe
             built = build_parent_section(
                 part=str(ctx.get("part") or ""),
                 chapter=str(ctx.get("chapter") or ""),
+                division=str(ctx.get("division") or ""),
                 section=str(ctx.get("section") or ""),
+                subsection=str(ctx.get("subsection") or ""),
                 article=str(ctx.get("article") or ""),
             )
             if built:

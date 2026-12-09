@@ -134,17 +134,28 @@ def _is_heading_line(text: str) -> bool:
     return len(letters) >= 3 and all(ch.isupper() for ch in letters)
 
 
-def _is_subsection_heading(text: str, raw_id: str = "") -> bool:
-    """Tell a "Tiểu mục" heading from a "Mục" heading (ids are not reliable: muc_6 may be a Tiểu mục)."""
-    if text:
-        return bool(_TEXT_SUBSECTION_RE.match(text))
-    return raw_id.lower().startswith("tieu")
+def _section_kind(text: str, raw_id: str = "") -> str:
+    """Classify a section-level heading as "division", "section" (Mục) or "subsection" (Tiểu mục).
+
+    Decided by the heading text, since source ids are not reliable: TVPL labels
+    Tiểu mục as muc_N, and also roman-numbered headings such as "II- TUYỂN DỤNG"
+    whose own "Mục I", "Mục II" sit below them. Such unlabelled headings are a
+    division above Mục.
+    """
+    if not text:
+        return "subsection" if raw_id.lower().startswith("tieu") else "section"
+    if _TEXT_SUBSECTION_RE.match(text):
+        return "subsection"
+    if _TEXT_SECTION_RE.match(text):
+        return "section"
+    return "division"
 
 
 def build_parent_section(
     *,
     part: str = "",
     chapter: str = "",
+    division: str = "",
     section: str = "",
     subsection: str = "",
     article: str = "",
@@ -152,7 +163,7 @@ def build_parent_section(
     """Build normalized structural path joined by ' > ' up to Article level."""
     parts = [
         _normalize_heading_text(value)
-        for value in (part, chapter, section, subsection, article)
+        for value in (part, chapter, division, section, subsection, article)
     ]
     parts = [p for p in parts if p]
     if not parts:
@@ -251,6 +262,7 @@ def build_html_structure_index(html_content: str) -> dict[str, Any]:
 
     current_part = ""
     current_chapter = ""
+    current_division = ""
     current_section = ""
     current_subsection = ""
     current_article = ""
@@ -285,6 +297,8 @@ def build_html_structure_index(html_content: str) -> dict[str, Any]:
                 current_subsection = _merge_heading_name(current_subsection, text)
             elif level == "section" and current_section:
                 current_section = _merge_heading_name(current_section, text)
+            elif level == "section" and current_division:
+                current_division = _merge_heading_name(current_division, text)
             elif level == "article" and current_article:
                 current_article = _cap_heading(
                     _merge_heading_name(current_article, text)
@@ -292,6 +306,7 @@ def build_html_structure_index(html_content: str) -> dict[str, Any]:
                 parent_sec = build_parent_section(
                     part=current_part,
                     chapter=current_chapter,
+                    division=current_division,
                     section=current_section,
                     subsection=current_subsection,
                     article=current_article,
@@ -305,6 +320,7 @@ def build_html_structure_index(html_content: str) -> dict[str, Any]:
             parent_sec = build_parent_section(
                 part=current_part,
                 chapter=current_chapter,
+                division=current_division,
                 section=current_section,
                 subsection=current_subsection,
                 article=current_article,
@@ -344,6 +360,7 @@ def build_html_structure_index(html_content: str) -> dict[str, Any]:
             in_appendix = True
             current_part = ""
             current_chapter = text
+            current_division = ""
             current_section = ""
             current_subsection = ""
             current_article = ""
@@ -353,6 +370,7 @@ def build_html_structure_index(html_content: str) -> dict[str, Any]:
             in_appendix = False
             current_part = text
             current_chapter = ""
+            current_division = ""
             current_section = ""
             current_subsection = ""
             current_article = ""
@@ -361,12 +379,20 @@ def build_html_structure_index(html_content: str) -> dict[str, Any]:
         elif is_chapter:
             in_appendix = False
             current_chapter = text
+            current_division = ""
             current_section = ""
             current_subsection = ""
             current_article = ""
             current_article_num = ""
             current_article_anchor_ids = []
-        elif is_section and _is_subsection_heading(text, raw_id):
+        elif is_section and _section_kind(text, raw_id) == "division":
+            current_division = text
+            current_section = ""
+            current_subsection = ""
+            current_article = ""
+            current_article_num = ""
+            current_article_anchor_ids = []
+        elif is_section and _section_kind(text, raw_id) == "subsection":
             current_subsection = text
             current_article = ""
             current_article_num = ""
@@ -389,6 +415,7 @@ def build_html_structure_index(html_content: str) -> dict[str, Any]:
         parent_sec = build_parent_section(
             part=current_part,
             chapter=current_chapter,
+            division=current_division,
             section=current_section,
             subsection=current_subsection,
             article=current_article,
@@ -1108,6 +1135,7 @@ def legal_chunking_html(
     chunks = []
     current_part = ""
     current_chapter = ""
+    current_division = ""
     current_section = ""
     current_subsection = ""
     current_article = ""
@@ -1123,6 +1151,7 @@ def legal_chunking_html(
         return build_parent_section(
             part=current_part,
             chapter=current_chapter,
+            division=current_division,
             section=current_section,
             subsection=current_subsection,
             article=current_article,
@@ -1137,6 +1166,8 @@ def legal_chunking_html(
         }
         if current_part:
             ctx["part"] = current_part
+        if current_division:
+            ctx["division"] = current_division
         if current_section:
             ctx["section"] = current_section
         if current_subsection:
@@ -1513,6 +1544,9 @@ def legal_chunking_html(
             if level == "section" and current_section:
                 current_section = _merge_heading_name(current_section, text)
                 continue
+            if level == "section" and current_division:
+                current_division = _merge_heading_name(current_division, text)
+                continue
             if level == "article" and current_article:
                 current_article = _cap_heading(
                     _merge_heading_name(current_article, text)
@@ -1538,6 +1572,7 @@ def legal_chunking_html(
             in_appendix = True
             current_part = ""
             current_chapter = text
+            current_division = ""
             current_section = ""
             current_subsection = ""
             current_article = ""
@@ -1562,6 +1597,7 @@ def legal_chunking_html(
             in_appendix = False
             current_part = text
             current_chapter = ""
+            current_division = ""
             current_section = ""
             current_subsection = ""
             current_article = ""
@@ -1585,6 +1621,7 @@ def legal_chunking_html(
                 block, "Chương", chapter_idx
             )
             current_chapter = text
+            current_division = ""
             current_section = ""
             current_subsection = ""
             current_article = ""
@@ -1600,7 +1637,12 @@ def legal_chunking_html(
             flush_current_article()
             section_idx = idx if level == "section" else section_match.group(1)
             check_missing_id_log(block, "Mục", section_idx)
-            if _is_subsection_heading(text, raw_id):
+            kind = _section_kind(text, raw_id)
+            if kind == "division":
+                current_division = text
+                current_section = ""
+                current_subsection = ""
+            elif kind == "subsection":
                 current_subsection = text
             else:
                 current_section = text

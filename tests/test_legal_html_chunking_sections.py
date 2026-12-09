@@ -149,3 +149,61 @@ def test_bare_heading_lines_without_ids_stay_content_when_the_level_has_ids():
     )
     assert "Mục II." in chunks[-1]["content"]
     assert all("CHƯƠNG II" not in (c["parent_section"] or "") for c in chunks)
+
+
+# TVPL labels roman-numbered headings muc_N, and the document's own "Mục I",
+# "Mục II" (some with ids, some without) sit below them.
+ROMAN_DIVISION_HTML = """
+<p id="muc_1">I- NHỮNG QUY ĐỊNH CHUNG</p>
+<p id="dieu_1">Điều 1. Phạm vi</p>
+<p>1. Nội dung điều một.</p>
+<p id="muc_2">II- TUYỂN DỤNG VÀ SỬ DỤNG CÔNG CHỨC</p>
+<p>Mục I. ĐIỀU KIỆN THI TUYỂN, TUYỂN DỤNG</p>
+<p id="dieu_2">Điều 2. Điều kiện</p>
+<p>1. Nội dung điều hai.</p>
+<p id="muc_3">Mục III. VỀ TUYỂN DỤNG, NHẬN VIỆC</p>
+<p id="dieu_3">Điều 3. Nhận việc</p>
+<p>1. Nội dung điều ba.</p>
+<p id="muc_4">IV. ĐIỀU KHOẢN THI HÀNH</p>
+<p id="dieu_4">Điều 4. Hiệu lực</p>
+<p>1. Nội dung điều bốn.</p>
+"""
+
+
+def test_mục_nests_under_an_unlabelled_roman_numbered_heading():
+    chunks = _chunk(ROMAN_DIVISION_HTML)
+    paths = [c["parent_section"] for c in chunks]
+
+    assert paths == [
+        "I- NHỮNG QUY ĐỊNH CHUNG > Điều 1. Phạm vi",
+        "II- TUYỂN DỤNG VÀ SỬ DỤNG CÔNG CHỨC > Mục I. ĐIỀU KIỆN THI TUYỂN, TUYỂN DỤNG"
+        " > Điều 2. Điều kiện",
+        "II- TUYỂN DỤNG VÀ SỬ DỤNG CÔNG CHỨC > Mục III. VỀ TUYỂN DỤNG, NHẬN VIỆC"
+        " > Điều 3. Nhận việc",
+        # A new roman-numbered heading closes the open Mục.
+        "IV. ĐIỀU KHOẢN THI HÀNH > Điều 4. Hiệu lực",
+    ]
+    assert chunks[1]["context"]["division"] == "II- TUYỂN DỤNG VÀ SỬ DỤNG CÔNG CHỨC"
+    assert chunks[1]["context"]["section"] == "Mục I. ĐIỀU KIỆN THI TUYỂN, TUYỂN DỤNG"
+
+    idx = build_html_structure_index(ROMAN_DIVISION_HTML)
+    for i, num in enumerate(("1", "2", "3", "4")):
+        assert idx["article_num_to_parent_section"][num] == paths[i]
+
+
+def test_roman_numbered_headings_alone_keep_their_path():
+    html = """
+    <p id="chuong_1">Chương I. QUY ĐỊNH CHUNG</p>
+    <p id="muc_1">I. PHẠM VI</p>
+    <p id="dieu_1">Điều 1. Phạm vi điều chỉnh</p>
+    <p>1. Nội dung điều một.</p>
+    <p id="muc_2">II. ĐỐI TƯỢNG</p>
+    <p id="dieu_2">Điều 2. Đối tượng áp dụng</p>
+    <p>1. Nội dung điều hai.</p>
+    """
+    paths = [c["parent_section"] for c in _chunk(html)]
+
+    assert paths == [
+        "Chương I. QUY ĐỊNH CHUNG > I. PHẠM VI > Điều 1. Phạm vi điều chỉnh",
+        "Chương I. QUY ĐỊNH CHUNG > II. ĐỐI TƯỢNG > Điều 2. Đối tượng áp dụng",
+    ]

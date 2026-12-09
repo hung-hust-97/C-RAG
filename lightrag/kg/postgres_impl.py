@@ -1262,7 +1262,12 @@ class PGKVStorage(BaseKVStorage):
                     INSERT INTO tbl_lightrag_document_chunk 
                     (legal_document_id, id, tokens, order_index, content, parent_section, create_time, update_time)
                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-                    ON CONFLICT (id) DO UPDATE SET 
+                    ON CONFLICT (id) DO UPDATE SET
+                        -- Re-attach a row detached by a re-chunk (legal_document_id NULL) when the same
+                        -- chunk comes back; a chunk id another document already owns keeps its owner.
+                        legal_document_id = COALESCE(
+                            tbl_lightrag_document_chunk.legal_document_id, EXCLUDED.legal_document_id
+                        ),
                         content = EXCLUDED.content,
                         parent_section = COALESCE(EXCLUDED.parent_section, tbl_lightrag_document_chunk.parent_section),
                         update_time = EXCLUDED.update_time,

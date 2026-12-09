@@ -668,9 +668,12 @@ class StageRunner:
     async def _document_already_terminal(self, event: PipelineStageEvent) -> bool:
         if event.stage_name == StageName.FINALIZE or not event.doc_id:
             return False
-        # A deliberate re-chunk of a processed document (scripts/rechunk_legal_documents.py)
-        # runs under a fresh run_id; chunking resets doc status, so only that stage needs this.
-        if event.stage_name == StageName.CHUNKING and event.metadata.get("force_rechunk"):
+        # A deliberate re-chunk of a processed document (scripts/rechunk_legal_documents.py, or a
+        # document KMS dispatches again) runs under a fresh run_id; chunking resets doc status, so
+        # only that stage and the re-extraction feeding it need this.
+        if event.stage_name in (StageName.CHUNKING, StageName.EXTRACTION) and event.metadata.get(
+            "force_rechunk"
+        ):
             return False
 
         try:

@@ -115,6 +115,16 @@ class IngressAdapter:
             },
         }
 
+    async def _run_already_did(self, run_id: str, stage_name: StageName) -> bool:
+        """True when run_id already finalized or already completed the stage KMS is dispatching."""
+        try:
+            for stages in ([StageName.FINALIZE], [stage_name]):
+                if await self.coordinator.are_stages_complete(run_id, stages):
+                    return True
+        except Exception as e:
+            logger.warning(f"Failed to check completed stages for run {run_id}: {e}")
+        return False
+
     @staticmethod
     def _canonical_doc_type(mapped_doc_type: str, kms_event: KmsEvent) -> str:
         payload_doc_type = str(kms_event.doc_type or "").lower()
@@ -182,15 +192,20 @@ class IngressAdapter:
         if terminal and not force_rechunk:
             logger.info(f"Skipping event for {doc_id} as it is already terminal")
             return
+        # KMS commits the new EXTRACTING/CHUNKING status before publishing, so a legal document it dispatches
+        # again is not terminal here even though C-RAG already ran run_id == doc_id; the runner would then
+        # drop the event as a finalized run or a completed-stage replay.
+        redispatched = is_legal and not terminal and await self._run_already_did(doc_id, stage_name)
+        fresh_run = terminal or redispatched
         # A changed document that C-RAG already finished needs a fresh run: run_id == doc_id would hit the
         # completed stage rows; scripts/rechunk_legal_documents.py uses the same convention.
-        run_id = f"{doc_id}-rechunk-{int(time.time())}" if terminal else doc_id
+        run_id = f"{doc_id}-rechunk-{int(time.time())}" if fresh_run else doc_id
 
-        logger.info(f"Ingress mapping: {topic} -> {out_topic} (doc_id={doc_id})")
+        logger.info(f"Ingress mapping: {topic} -> {out_topic} (doc_id={doc_id} run_id={run_id})")
 
         metadata = kms_event.model_dump(by_alias=False)
         metadata["doc_type"] = doc_type
-        metadata["force_rechunk"] = bool(terminal and force_rechunk)
+        metadata["force_rechunk"] = fresh_run
         # Create pipeline event
         pipeline_event = PipelineStageEvent(
             run_id=run_id,

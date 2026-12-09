@@ -108,17 +108,51 @@ def _cap_heading(text: str, max_chars: int = _MAX_ARTICLE_HEADING_CHARS) -> str:
     return cut.rstrip(" ,;:.-–—") + "…"
 
 
+_TEXT_SUBSECTION_RE = re.compile(r"^Tiểu\s+mục\b", re.IGNORECASE)
+_HEADING_LINE_RE = re.compile(
+    r"^(?:Phần\s+(?:thứ\s+[^\s.:]+|[IVXLCDM]+|\d+)|Chương\s+[IVXLCDM0-9]+"
+    r"|(?:Tiểu\s+mục|Mục)\s+[IVXLCDM0-9]+)\s*[.:\-–—]?\s*(?P<title>.*)$",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _is_heading_line(text: str) -> bool:
+    """True for a standalone Phần/Chương/Mục/Tiểu mục heading line with a title.
+
+    A heading is the label and number followed by an all-uppercase title
+    ("Mục 4. TRÁCH NHIỆM DÂN SỰ"). Prose such as "Mục 2 Chương này quy định
+    ..." is not, and neither is a bare "Mục II." or "CHƯƠNG I" (table-of-contents
+    entries, form labels). Used when a document anchors only some headings of a
+    level with HTML ids, so the headings without ids still open their unit.
+    """
+    if len(text) > 200:
+        return False
+    match = _HEADING_LINE_RE.match(text)
+    if not match:
+        return False
+    letters = [ch for ch in match.group("title") if ch.isalpha()]
+    return len(letters) >= 3 and all(ch.isupper() for ch in letters)
+
+
+def _is_subsection_heading(text: str, raw_id: str = "") -> bool:
+    """Tell a "Tiểu mục" heading from a "Mục" heading (ids are not reliable: muc_6 may be a Tiểu mục)."""
+    if text:
+        return bool(_TEXT_SUBSECTION_RE.match(text))
+    return raw_id.lower().startswith("tieu")
+
+
 def build_parent_section(
     *,
     part: str = "",
     chapter: str = "",
     section: str = "",
+    subsection: str = "",
     article: str = "",
 ) -> str | None:
     """Build normalized structural path joined by ' > ' up to Article level."""
     parts = [
         _normalize_heading_text(value)
-        for value in (part, chapter, section, article)
+        for value in (part, chapter, section, subsection, article)
     ]
     parts = [p for p in parts if p]
     if not parts:
@@ -218,8 +252,12 @@ def build_html_structure_index(html_content: str) -> dict[str, Any]:
     current_part = ""
     current_chapter = ""
     current_section = ""
+    current_subsection = ""
     current_article = ""
     current_article_num = ""
+    # A Phần/Chương line without an id inside an appendix is the appendix's own
+    # outline (forms, guides), not a unit of the document body.
+    in_appendix = False
 
     id_to_parent_section: dict[str, str] = {}
     article_num_to_parent_section: dict[str, str] = {}
@@ -233,7 +271,7 @@ def build_html_structure_index(html_content: str) -> dict[str, Any]:
 
     for block in blocks:
         text = _normalize_heading_text(block.get_text(" ", strip=True))
-        level, idx, is_name, _ = extract_html_structure_marker(block)
+        level, idx, is_name, raw_id = extract_html_structure_marker(block)
         anchor_ids = _collect_element_anchor_ids(block)
 
         if is_name:
@@ -243,6 +281,8 @@ def build_html_structure_index(html_content: str) -> dict[str, Any]:
                 current_part = _merge_heading_name(current_part, text)
             elif level == "chapter" and current_chapter:
                 current_chapter = _merge_heading_name(current_chapter, text)
+            elif level == "section" and current_subsection:
+                current_subsection = _merge_heading_name(current_subsection, text)
             elif level == "section" and current_section:
                 current_section = _merge_heading_name(current_section, text)
             elif level == "article" and current_article:
@@ -253,6 +293,7 @@ def build_html_structure_index(html_content: str) -> dict[str, Any]:
                     part=current_part,
                     chapter=current_chapter,
                     section=current_section,
+                    subsection=current_subsection,
                     article=current_article,
                 )
                 if parent_sec:
@@ -265,6 +306,7 @@ def build_html_structure_index(html_content: str) -> dict[str, Any]:
                 part=current_part,
                 chapter=current_chapter,
                 section=current_section,
+                subsection=current_subsection,
                 article=current_article,
             )
             _record_current_anchors(anchor_ids, parent_sec)
@@ -278,44 +320,60 @@ def build_html_structure_index(html_content: str) -> dict[str, Any]:
             and bool(_TEXT_APPENDIX_RE.match(text))
         )
         is_part = (level == "part") or (
-            not has_part_ids
+            (not has_part_ids or (_is_heading_line(text) and not in_appendix))
             and not level
             and block.name != "table"
             and len(text) <= 200
             and bool(_TEXT_PART_RE.match(text))
         )
         is_chapter = (level == "chapter") or (
-            not has_chapter_ids and not level and bool(_TEXT_CHAPTER_RE.match(text))
+            (not has_chapter_ids or (_is_heading_line(text) and not in_appendix))
+            and not level
+            and bool(_TEXT_CHAPTER_RE.match(text))
         )
         is_section = (level == "section") or (
-            not has_section_ids and not level and bool(_TEXT_SECTION_RE.match(text))
+            (not has_section_ids or _is_heading_line(text))
+            and not level
+            and bool(_TEXT_SECTION_RE.match(text))
         )
         is_article = (level == "article") or (
             not has_article_ids and not level and bool(_TEXT_ARTICLE_RE.match(text))
         )
 
         if is_appendix:
+            in_appendix = True
             current_part = ""
             current_chapter = text
             current_section = ""
+            current_subsection = ""
             current_article = ""
             current_article_num = ""
             current_article_anchor_ids = []
         elif is_part:
+            in_appendix = False
             current_part = text
             current_chapter = ""
             current_section = ""
+            current_subsection = ""
             current_article = ""
             current_article_num = ""
             current_article_anchor_ids = []
         elif is_chapter:
+            in_appendix = False
             current_chapter = text
             current_section = ""
+            current_subsection = ""
+            current_article = ""
+            current_article_num = ""
+            current_article_anchor_ids = []
+        elif is_section and _is_subsection_heading(text, raw_id):
+            current_subsection = text
             current_article = ""
             current_article_num = ""
             current_article_anchor_ids = []
         elif is_section:
             current_section = text
+            current_subsection = ""
             current_article = ""
             current_article_num = ""
             current_article_anchor_ids = []
@@ -332,6 +390,7 @@ def build_html_structure_index(html_content: str) -> dict[str, Any]:
             part=current_part,
             chapter=current_chapter,
             section=current_section,
+            subsection=current_subsection,
             article=current_article,
         )
         _record_current_anchors(anchor_ids, parent_sec)
@@ -1023,7 +1082,9 @@ def legal_chunking_html(
 
     # Document-level hybrid detection: if HTML already carries dieu_* (or
     # phan_/chuong_/muc_) anchor IDs/names, split that level strictly by those
-    # HTML markers to avoid false splits on cross-reference paragraphs.
+    # HTML markers to avoid false splits on cross-reference paragraphs. Sources
+    # often anchor only some headings of a level, so a Phần/Chương/Mục line
+    # without an id still opens its unit when it is a standalone heading line.
     has_appendix_ids = False
     has_part_ids = False
     has_chapter_ids = False
@@ -1048,7 +1109,9 @@ def legal_chunking_html(
     current_part = ""
     current_chapter = ""
     current_section = ""
+    current_subsection = ""
     current_article = ""
+    in_appendix = False
 
     clause_pattern = re.compile(r"^\s*(?:Khoản\s+)?(\d+)[.:]\s+", re.IGNORECASE)
     point_pattern = re.compile(r"^\s*(?:Điểm\s+)?([a-z])[.)]\s+", re.IGNORECASE)
@@ -1061,6 +1124,7 @@ def legal_chunking_html(
             part=current_part,
             chapter=current_chapter,
             section=current_section,
+            subsection=current_subsection,
             article=current_article,
         )
 
@@ -1075,6 +1139,8 @@ def legal_chunking_html(
             ctx["part"] = current_part
         if current_section:
             ctx["section"] = current_section
+        if current_subsection:
+            ctx["subsection"] = current_subsection
         if clause_range:
             ctx["clauses"] = clause_range
         if point_range:
@@ -1429,7 +1495,7 @@ def legal_chunking_html(
 
     for block in blocks:
         text = _normalize_heading_text(block.get_text(" ", strip=True))
-        level, idx, is_name, _ = extract_html_structure_marker(block)
+        level, idx, is_name, raw_id = extract_html_structure_marker(block)
 
         if is_name:
             if level == "appendix" and current_chapter:
@@ -1440,6 +1506,9 @@ def legal_chunking_html(
                 continue
             if level == "chapter" and current_chapter:
                 current_chapter = _merge_heading_name(current_chapter, text)
+                continue
+            if level == "section" and current_subsection:
+                current_subsection = _merge_heading_name(current_subsection, text)
                 continue
             if level == "section" and current_section:
                 current_section = _merge_heading_name(current_section, text)
@@ -1466,9 +1535,11 @@ def legal_chunking_html(
         )
         if level == "appendix" or appendix_match:
             flush_current_article()
+            in_appendix = True
             current_part = ""
             current_chapter = text
             current_section = ""
+            current_subsection = ""
             current_article = ""
             current_chapter_anchor = None
             current_article_anchor = None
@@ -1476,44 +1547,64 @@ def legal_chunking_html(
 
         part_match = (
             None
-            if (has_part_ids or level or block.name == "table" or len(text) > 200)
+            if (
+                (has_part_ids and (in_appendix or not _is_heading_line(text)))
+                or level
+                or block.name == "table"
+                or len(text) > 200
+            )
             else _TEXT_PART_RE.match(text)
         )
         if level == "part" or part_match:
             flush_current_article()
             part_idx = idx if level == "part" else part_match.group(1)
             check_missing_id_log(block, "Phần", part_idx)
+            in_appendix = False
             current_part = text
             current_chapter = ""
             current_section = ""
+            current_subsection = ""
             current_article = ""
             current_chapter_anchor = None
             current_article_anchor = None
             continue
 
         chapter_match = (
-            None if (has_chapter_ids or level) else _TEXT_CHAPTER_RE.match(text)
+            None
+            if (
+                (has_chapter_ids and (in_appendix or not _is_heading_line(text)))
+                or level
+            )
+            else _TEXT_CHAPTER_RE.match(text)
         )
         if level == "chapter" or chapter_match:
             flush_current_article()
             chapter_idx = idx if level == "chapter" else chapter_match.group(1)
+            in_appendix = False
             current_chapter_anchor = check_missing_id_log(
                 block, "Chương", chapter_idx
             )
             current_chapter = text
             current_section = ""
+            current_subsection = ""
             current_article = ""
             current_article_anchor = None
             continue
 
         section_match = (
-            None if (has_section_ids or level) else _TEXT_SECTION_RE.match(text)
+            None
+            if ((has_section_ids and not _is_heading_line(text)) or level)
+            else _TEXT_SECTION_RE.match(text)
         )
         if level == "section" or section_match:
             flush_current_article()
             section_idx = idx if level == "section" else section_match.group(1)
             check_missing_id_log(block, "Mục", section_idx)
-            current_section = text
+            if _is_subsection_heading(text, raw_id):
+                current_subsection = text
+            else:
+                current_section = text
+                current_subsection = ""
             current_article = ""
             current_article_anchor = None
             continue

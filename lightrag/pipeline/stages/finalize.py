@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from typing import Any, Literal
 
 from lightrag.base import DocStatus
-from lightrag.pipeline.models import PipelineStageEvent, StageResult
+from lightrag.pipeline.models import PipelineStageEvent, StageName, StageResult
 from lightrag.utils import logger
 
 from kafka_worker.config import (
@@ -321,6 +321,58 @@ async def _get_chunks_count(event: PipelineStageEvent, context: Any) -> int:
     return int(chunks_count or 0)
 
 
+# An entity is orphaned only when neither it nor any of its relations is linked to a chunk:
+# an entity the LLM named only as a relation endpoint has no tbl_chunk_entity row, yet its
+# relation is still linked (tbl_chunk_relation), and deleting it would drop that relation.
+_ORPHANED_CANDIDATES_WHERE = (
+    "WHERE e.id = ANY($1::uuid[]) "
+    "AND NOT EXISTS (SELECT 1 FROM tbl_chunk_entity c WHERE c.entity_id = e.id) "
+    "AND NOT EXISTS (SELECT 1 FROM tbl_lightrag_relation r "
+    "JOIN tbl_chunk_relation cr ON cr.relation_id = r.id "
+    "WHERE r.source_entity_id = e.id OR r.target_entity_id = e.id)"
+)
+
+
+async def _delete_orphaned_stale_entities(
+    event: PipelineStageEvent, context: Any
+) -> int:
+    """Delete the entities a general re-chunk unlinked and this run did not link again.
+
+    Chunking records the entities its deleted chunks were linked to. By now this run's
+    KG links are written, so the candidates that are now orphaned are removed from
+    tbl_lightrag_entity (their relations cascade) and then from Neo4j. Postgres goes
+    first in one statement: if it refuses (a link appeared meanwhile), Neo4j is left
+    untouched. Only these candidates are checked, not the whole workspace, so entities
+    another document is still writing are left alone.
+    """
+    artifact_uri = event.metadata.get("stale_entities_artifact_uri")
+    if not artifact_uri or event.generation_id is not None:
+        return 0
+    rows = await context.artifact_store.read_jsonl(artifact_uri)
+    candidate_ids = sorted({str(row["entity_id"]) for row in rows if row.get("entity_id")})
+    if not candidate_ids:
+        return 0
+
+    rag = await get_rag_for_event(context, event, profile=StageName.FINALIZE.value)
+    db = rag.text_chunks.db
+    deleted = await db.query(
+        f"DELETE FROM tbl_lightrag_entity e {_ORPHANED_CANDIDATES_WHERE} RETURNING e.name",
+        [candidate_ids],
+        multirows=True,
+    )
+    if not deleted:
+        return 0
+    await rag.chunk_entity_relation_graph.remove_nodes([row["name"] for row in deleted])
+    logger.info(
+        "[Pipeline] Deleted orphaned entities doc_id=%s run_id=%s candidates=%s deleted=%s",
+        event.doc_id,
+        event.run_id,
+        len(candidate_ids),
+        len(deleted),
+    )
+    return len(deleted)
+
+
 def _build_failed_result(
     event: PipelineStageEvent, error_info: dict[str, Any]
 ) -> StageResult:
@@ -373,6 +425,17 @@ async def run_finalize_stage(event: PipelineStageEvent, context: Any) -> StageRe
         except Exception as exc:
             logger.warning("[Pipeline] Finalize failed to update doc_status: %s", exc)
         return _build_failed_result(event, error_info)
+
+    if doc_type == "general" and getattr(context, "artifact_store", None):
+        try:
+            await _delete_orphaned_stale_entities(event, context)
+        except Exception as exc:
+            logger.warning(
+                "[Pipeline] Failed to delete orphaned entities for run_id=%s doc_id=%s: %s",
+                event.run_id,
+                event.doc_id,
+                exc,
+            )
 
     if getattr(context, "artifact_store", None):
         cleanup_enabled = os.getenv("PIPELINE_CLEANUP_ARTIFACTS_ON_FINALIZE", "true").lower() in {

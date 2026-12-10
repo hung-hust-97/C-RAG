@@ -174,7 +174,7 @@ async def _detach_stale_legal_chunks(
 
 async def _delete_stale_general_chunks(
     rag: Any, document_id: str, keep_chunk_ids: list[str]
-) -> int:
+) -> list[str]:
     """Delete chunks of a general document that a re-chunk no longer produces.
 
     Runs before the upsert: (document_id, order_index) is unique, so the previous
@@ -182,10 +182,13 @@ async def _delete_stale_general_chunks(
     general chunks are removed the way KMS removes a deleted document: link rows first
     (tbl_chunk_entity / tbl_chunk_relation have no ON DELETE CASCADE), then the rows
     (their LLM cache cascades) and their Milvus vectors.
+
+    Returns the ids of the entities the deleted chunks were linked to. Finalize deletes
+    the ones the new pass did not link again, as KMS does after deleting a document.
     """
     db = getattr(rag.text_chunks, "db", None)
     if db is None:
-        return 0
+        return []
     from lightrag.kg.postgres_impl import to_uuid
 
     rows = await db.query(
@@ -196,7 +199,12 @@ async def _delete_stale_general_chunks(
     keep = {chunk_id.removeprefix("chunk-") for chunk_id in keep_chunk_ids}
     stale_ids = [str(row["id"]) for row in rows or [] if str(row["id"]) not in keep]
     if not stale_ids:
-        return 0
+        return []
+    linked_entities = await db.query(
+        "SELECT DISTINCT entity_id FROM tbl_chunk_entity WHERE chunk_id = ANY($1::uuid[])",
+        [stale_ids],
+        multirows=True,
+    )
     for table in ("tbl_chunk_entity", "tbl_chunk_relation"):
         await db.execute(f"DELETE FROM {table} WHERE chunk_id = ANY($1::uuid[])", [stale_ids])
     await db.execute(
@@ -204,13 +212,15 @@ async def _delete_stale_general_chunks(
         [to_uuid(document_id), stale_ids],
     )
     await rag.chunks_vdb.delete([f"chunk-{chunk_id}" for chunk_id in stale_ids])
+    stale_entity_ids = [str(row["entity_id"]) for row in linked_entities or []]
     logger.info(
-        "[Pipeline] Deleted stale general chunks doc_id=%s stale=%s kept=%s",
+        "[Pipeline] Deleted stale general chunks doc_id=%s stale=%s kept=%s linked_entities=%s",
         document_id,
         len(stale_ids),
         len(keep),
+        len(stale_entity_ids),
     )
-    return len(stale_ids)
+    return stale_entity_ids
 
 
 async def _read_s3_text(object_key: str) -> str:
@@ -597,8 +607,9 @@ async def run_chunking_stage(event: PipelineStageEvent, context: Any) -> StageRe
         raise ValueError(f"No chunks generated for doc_id={event.doc_id}")
 
     chunk_ids = list(chunks.keys())
+    stale_entity_ids: list[str] = []
     if str(doc_type).strip().lower() != "legal" and event.generation_id is None:
-        await _delete_stale_general_chunks(rag, event.doc_id, chunk_ids)
+        stale_entity_ids = await _delete_stale_general_chunks(rag, event.doc_id, chunk_ids)
     await rag.text_chunks.upsert(chunks)
     if (
         str(doc_type).strip().lower() == "legal"
@@ -647,6 +658,20 @@ async def run_chunking_stage(event: PipelineStageEvent, context: Any) -> StageRe
         },
     )
 
+    # Finalize deletes the ones still unlinked once this run's KG is written; the list
+    # can be large, so it travels as an artifact rather than in every event's metadata.
+    stale_entities_metadata: dict[str, Any] = {}
+    if stale_entity_ids:
+        stale_entities_artifact = await context.artifact_store.write_jsonl(
+            run_id=event.run_id,
+            stage=event.stage_name,
+            name=f"{event.doc_id}.stale-entities.jsonl",
+            rows=[{"entity_id": entity_id} for entity_id in stale_entity_ids],
+            kind="stale_entities",
+            metadata={"doc_id": event.doc_id, "workspace_id": event.workspace_id},
+        )
+        stale_entities_metadata["stale_entities_artifact_uri"] = stale_entities_artifact.uri
+
     chunk_embedding_shard_size = _env_int("PIPELINE_CHUNK_EMBEDDING_SHARD_SIZE", 512)
     if event.debug_sync or context.debug_sync:
         chunk_embedding_shard_size = len(chunk_ids)
@@ -671,6 +696,7 @@ async def run_chunking_stage(event: PipelineStageEvent, context: Any) -> StageRe
                     "chunks_artifact_uri": chunks_artifact.uri,
                     "chunk_ids": shard_chunk_ids,
                     "chunk_embedding_shard_size": chunk_embedding_shard_size,
+                    **stale_entities_metadata,
                 },
             )
         )
@@ -699,6 +725,7 @@ async def run_chunking_stage(event: PipelineStageEvent, context: Any) -> StageRe
                         "chunks_artifact_uri": chunks_artifact.uri,
                         "chunk_ids": shard_chunk_ids,
                         "legal_single_shard": legal_single_shard,
+                        **stale_entities_metadata,
                     },
                 )
             )

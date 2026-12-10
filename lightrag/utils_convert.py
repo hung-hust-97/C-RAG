@@ -1,6 +1,19 @@
+import html
 import re
 
 from lightrag.utils import logger
+
+_MD_HEADING_PREFIX_RE = re.compile(r"^#{1,6}\s*")
+_MD_BOLD_RE = re.compile(r"\*\*(.+?)\*\*")
+# Inline tags the OCR emits on purpose (table cell line breaks, highlights, footnotes).
+_KEPT_INLINE_TAG_RE = re.compile(r"&lt;(/?(?:br|mark|sup|sub|b|i|u))\s*/?&gt;", re.IGNORECASE)
+
+
+def _inline_markdown_to_html(text):
+    """Escape OCR text (a stray "<" would swallow the following markup), keep its
+    simple inline tags, drop heading markers and turn **bold** into <b>."""
+    text = _KEPT_INLINE_TAG_RE.sub(r"<\1>", html.escape(text, quote=False))
+    return _MD_BOLD_RE.sub(r"<b>\1</b>", _MD_HEADING_PREFIX_RE.sub("", text))
 
 
 class Node:
@@ -20,17 +33,17 @@ class HeaderNode(Node):
         self.trich_yeu = ""
 
     def to_html(self):
-        left_content = "<br>".join(self.co_quan)
+        left_content = "<br>".join(_inline_markdown_to_html(line) for line in self.co_quan)
         if self.so_hieu:
-            left_content += f"<br>-------<br>{self.so_hieu}"
+            left_content += f"<br>-------<br>{_inline_markdown_to_html(self.so_hieu)}"
         if self.trich_yeu:
-            left_content += f"<br><i>{self.trich_yeu}</i>"
+            left_content += f"<br><i>{_inline_markdown_to_html(self.trich_yeu)}</i>"
 
         right_content = (
             f"<b>{self.quoc_hieu[0]}<br>{self.quoc_hieu[1]}<br>------------------</b>"
         )
         if self.ngay_thang:
-            right_content += f"<br><br><i>{self.ngay_thang}</i>"
+            right_content += f"<br><br><i>{_inline_markdown_to_html(self.ngay_thang)}</i>"
 
         return f"""
         <table border="0" cellspacing="0" cellpadding="0" width="100%" style="margin-bottom: 20px;">
@@ -42,12 +55,14 @@ class HeaderNode(Node):
         """
 
 
+# The legal HTML chunker (legal_document.chunking._extract_html_blocks) only reads
+# <p>, <table> and <h1>-<h6> blocks, so text blocks must be <p>, not <div>.
 class TitleNode(Node):
     def __init__(self, title):
         self.title = title
 
     def to_html(self):
-        return f'<div style="text-align: center; font-weight: bold; font-size: 14pt; text-transform: uppercase; margin: 20px 0;">{self.title}</div>'
+        return f'<p style="text-align: center; font-weight: bold; font-size: 14pt; text-transform: uppercase; margin: 20px 0;">{_inline_markdown_to_html(self.title)}</p>'
 
 
 class RecipientNode(Node):
@@ -55,7 +70,7 @@ class RecipientNode(Node):
         self.lines = []
 
     def to_html(self):
-        content = "<br>".join(self.lines)
+        content = "<br>".join(_inline_markdown_to_html(line) for line in self.lines)
         return f"""
         <table border="0" cellspacing="0" cellpadding="0" width="100%" style="margin-bottom: 15px;">
             <tr>
@@ -71,12 +86,13 @@ class BodyBlockNode(Node):
         self.text = text
 
     def to_html(self):
+        text = _inline_markdown_to_html(self.text)
         # Handle list items vs normal paragraphs
         if self.text.startswith("-") or re.match(
             r"^([a-đz])\)", self.text, re.IGNORECASE
         ):
-            return f'<div style="text-align: justify; margin-left: 1.27cm; margin-bottom: 6pt;">{self.text}</div>'
-        return f'<div style="text-align: justify; text-indent: 1.27cm; margin-bottom: 6pt;">{self.text}</div>'
+            return f'<p style="text-align: justify; margin-left: 1.27cm; margin-bottom: 6pt;">{text}</p>'
+        return f'<p style="text-align: justify; text-indent: 1.27cm; margin-bottom: 6pt;">{text}</p>'
 
 
 class SignatureNode(Node):
@@ -86,7 +102,7 @@ class SignatureNode(Node):
         self.nguoi_ky = ""
 
     def to_html(self):
-        noi_nhan_html = "<br>".join(self.noi_nhan)
+        noi_nhan_html = "<br>".join(_inline_markdown_to_html(line) for line in self.noi_nhan)
         return f"""
         <table border="0" cellspacing="0" cellpadding="0" width="100%" style="margin-top: 30px;">
             <tr>
@@ -95,8 +111,8 @@ class SignatureNode(Node):
                     <span style="font-size: 11pt;">{noi_nhan_html}</span>
                 </td>
                 <td width="50%" valign="top" align="center">
-                    <b>{self.chuc_danh}</b><br><br><br><br><br>
-                    <b>{self.nguoi_ky}</b>
+                    <b>{_inline_markdown_to_html(self.chuc_danh)}</b><br><br><br><br><br>
+                    <b>{_inline_markdown_to_html(self.nguoi_ky)}</b>
                 </td>
             </tr>
         </table>
@@ -116,61 +132,69 @@ class DocumentBuilder:
 
         for line in lines:
             lower_line = line.lower()
+            # OCR output wraps lines in markdown markers ("##### **Số: ...**"); match on the bare text.
+            key = lower_line.strip("#*_> ")
 
             # State Transitions
-            if (
-                "cộng hòa" in lower_line
-                or "độc lập" in lower_line
-                or line.startswith("---")
+            if line.startswith("---") or (
+                self.state == "HEADER" and ("cộng hòa" in key or "độc lập" in key)
             ):
                 continue
 
-            if lower_line.startswith("kính gửi:"):
+            if key.startswith("kính gửi:"):
+                self._close_open_blocks()
                 self._commit_header()
                 self.state = "RECIPIENT"
                 self.current_recipient = RecipientNode()
+                rest = line[line.find(":") + 1 :].strip(" *_")
+                if rest:
+                    self.current_recipient.lines.append(rest)
                 continue
 
-            if lower_line.startswith("nơi nhận:"):
+            if key.startswith("nơi nhận:"):
+                self._close_open_blocks()
+                self._commit_header()
                 self.state = "SIGNATURE"
                 self.current_signature = SignatureNode()
+                rest = line[line.find(":") + 1 :].strip(" *_")
+                if rest:
+                    self.current_signature.noi_nhan.append(rest)
                 continue
 
             # State Handlers
             if self.state == "HEADER":
+                header = self.current_header
                 if (
-                    "ngày" in lower_line
-                    and "tháng" in lower_line
-                    and "năm" in lower_line
+                    not header.ngay_thang
+                    and "ngày" in key
+                    and "tháng" in key
+                    and "năm" in key
                 ):
-                    self.current_header.ngay_thang = line
-                elif lower_line.startswith("số:"):
-                    self.current_header.so_hieu = line
-                elif lower_line.startswith("v/v"):
-                    self.current_header.trich_yeu = line
-                elif lower_line == "quyết định" or lower_line.startswith("chỉ thị"):
+                    header.ngay_thang = line
+                elif not header.so_hieu and key.startswith("số:"):
+                    header.so_hieu = line
+                elif not header.trich_yeu and key.startswith("v/v"):
+                    header.trich_yeu = line
+                elif key == "quyết định" or key.startswith("chỉ thị"):
                     self._commit_header()
                     self.nodes.append(TitleNode(line))
                     self.state = "BODY"
+                elif len(header.co_quan) < 2 and not header.so_hieu:
+                    header.co_quan.append(line)
                 else:
-                    if (
-                        len(self.current_header.co_quan) < 2
-                        and not self.current_header.so_hieu
-                    ):
-                        self.current_header.co_quan.append(line)
-                    elif self.current_header.so_hieu or self.current_header.trich_yeu:
-                        self._commit_header()
-                        self.state = "BODY"
-                        self.nodes.append(BodyBlockNode(line))
+                    # The header is full: every further line is body content.
+                    self._commit_header()
+                    self.state = "BODY"
+                    self.nodes.append(BodyBlockNode(line))
 
             elif self.state == "RECIPIENT":
                 if (
                     line[0].isupper()
                     and not line.startswith("-")
-                    and not lower_line.startswith("đồng kính gửi")
+                    and not key.startswith("đồng kính gửi")
                 ):
                     # Kính gửi block ends, body starts
-                    self.nodes.append(self.current_recipient)
+                    self._close_open_blocks()
                     self.state = "BODY"
                     self.nodes.append(BodyBlockNode(line))
                 else:
@@ -180,18 +204,35 @@ class DocumentBuilder:
                 self.nodes.append(BodyBlockNode(line))
 
             elif self.state == "SIGNATURE":
-                if line.isupper() and len(line) > 5 and not line.startswith("-"):
-                    self.current_signature.chuc_danh = line
-                elif self.current_signature.chuc_danh and line:
-                    self.current_signature.nguoi_ky = line
+                signature = self.current_signature
+                if signature.nguoi_ky:
+                    # The signature block is complete; what follows (appendices,
+                    # the next part of a consolidated text) is body content.
+                    self._close_open_blocks()
+                    self.state = "BODY"
+                    self.nodes.append(BodyBlockNode(line))
+                elif line.isupper() and len(line) > 5 and not line.startswith("-"):
+                    signature.chuc_danh = (
+                        f"{signature.chuc_danh}<br>{line}" if signature.chuc_danh else line
+                    )
+                elif signature.chuc_danh:
+                    signature.nguoi_ky = line
                 else:
-                    self.current_signature.noi_nhan.append(line)
+                    signature.noi_nhan.append(line)
 
         # Final commit
         if self.current_header not in self.nodes and self.state == "HEADER":
             self._commit_header()
-        if self.current_signature:
+        self._close_open_blocks()
+
+    def _close_open_blocks(self):
+        """Append the open recipient/signature block so it keeps its place in the document."""
+        if self.current_recipient is not None:
+            self.nodes.append(self.current_recipient)
+            self.current_recipient = None
+        if self.current_signature is not None:
             self.nodes.append(self.current_signature)
+            self.current_signature = None
 
     def _commit_header(self):
         if self.current_header and self.current_header not in self.nodes:
@@ -216,6 +257,8 @@ class DocumentBuilder:
 
 
 def convert_document(md_text):
+    # OCR output can carry lone UTF-16 surrogates, which cannot be written as UTF-8.
+    md_text = md_text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
     builder = DocumentBuilder()
     builder.parse(md_text)
     html_output = builder.render()

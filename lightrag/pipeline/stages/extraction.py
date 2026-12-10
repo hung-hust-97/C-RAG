@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import os
+import re
 import traceback
 from datetime import datetime, timezone
 from typing import Any
@@ -281,6 +282,18 @@ _TEXT_LAYER_MIN_PAGE_CHARS = 100
 _TEXT_LAYER_MIN_PAGE_SHARE = 0.9
 # Characters that legacy Vietnamese font encodings (TCVN3/VNI) leave in a text layer.
 _LEGACY_FONT_MARKERS = set("¸µ¶·¹¨®©ª«¬¯°±²³´½¾¿ÆÇÐÑØÞßæçðñøþ")
+# Letters carrying Vietnamese diacritics. Well-formed Vietnamese text has >= ~0.22 of its
+# letters in this set; a text layer with a broken font mapping ("CQNG HoA xA H(H CHU NGHiA")
+# keeps the letters but loses the marks, which the legacy-marker check above does not catch.
+_VI_MARKED_LETTERS = set(
+    "àáảãạăằắẳẵặâầấẩẫậèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵđ"
+)
+_MIN_VI_MARKED_RATIO = 0.20
+_OCR_MIN_RATIO_GAIN = 0.05
+_ENGLISH_STOPWORDS = frozenset(
+    "the of and is for with by that this are shall from which be or not any as".split()
+)
+_ENGLISH_MIN_STOPWORD_SHARE = 0.06
 
 
 def _text_layer_is_usable(page_texts: list[str]) -> tuple[bool, str]:
@@ -340,6 +353,23 @@ def _extract_pdf_text_layer(file_bytes: bytes, pdf_name: str) -> str | None:
         return content
 
 
+def _vi_marked_ratio(text: str) -> float:
+    letters = [ch for ch in text.lower() if ch.isalpha()]
+    return sum(ch in _VI_MARKED_LETTERS for ch in letters) / max(len(letters), 1)
+
+
+def _looks_english(text: str) -> bool:
+    words = re.findall(r"[a-z]+", text.lower())
+    if len(words) < 50:
+        return False
+    return sum(w in _ENGLISH_STOPWORDS for w in words) / len(words) >= _ENGLISH_MIN_STOPWORD_SHARE
+
+
+def _text_layer_lacks_diacritics(text: str) -> bool:
+    """True when a text layer reads like Vietnamese stripped of its diacritics."""
+    return _vi_marked_ratio(text) < _MIN_VI_MARKED_RATIO and not _looks_english(text)
+
+
 async def _extract_pdf_content(file_bytes: bytes, pdf_name: str) -> str:
     if os.getenv("PIPELINE_PDF_TEXT_LAYER", "true").strip().lower() not in {
         "0",
@@ -359,6 +389,37 @@ async def _extract_pdf_content(file_bytes: bytes, pdf_name: str) -> str:
             )
             content = None
         if content and content.strip():
+            if not _text_layer_lacks_diacritics(content):
+                return content
+            text_ratio = _vi_marked_ratio(content)
+            logger.info(
+                "[Extract Stage] PDF text layer of %s lacks Vietnamese diacritics (ratio=%.3f); trying OCR",
+                pdf_name,
+                text_ratio,
+            )
+            ocr_content = await _extract_pdf_content_by_batches(
+                file_bytes,
+                pdf_name,
+                pages_per_batch=5,
+                dpi=200,
+                jpeg_quality=75,
+                max_page_width_px=1400,
+            )
+            ocr_ratio = _vi_marked_ratio(ocr_content)
+            # Other languages OCR to about the same ratio, so they keep their text layer.
+            if ocr_ratio >= text_ratio + _OCR_MIN_RATIO_GAIN:
+                logger.info(
+                    "[Extract Stage] Using OCR for %s (diacritic ratio %.3f -> %.3f)",
+                    pdf_name,
+                    text_ratio,
+                    ocr_ratio,
+                )
+                return ocr_content
+            logger.info(
+                "[Extract Stage] Keeping PDF text layer for %s (OCR diacritic ratio %.3f)",
+                pdf_name,
+                ocr_ratio,
+            )
             return content
     return await _extract_pdf_content_by_batches(
         file_bytes,

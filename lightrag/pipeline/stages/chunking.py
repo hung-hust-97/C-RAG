@@ -172,6 +172,47 @@ async def _detach_stale_legal_chunks(
     return len(stale_ids)
 
 
+async def _delete_stale_general_chunks(
+    rag: Any, document_id: str, keep_chunk_ids: list[str]
+) -> int:
+    """Delete chunks of a general document that a re-chunk no longer produces.
+
+    Runs before the upsert: (document_id, order_index) is unique, so the previous
+    chunks would collide with the new ones. Unlike legal chunks (detached, see above),
+    general chunks are removed the way KMS removes a deleted document: link rows first
+    (tbl_chunk_entity / tbl_chunk_relation have no ON DELETE CASCADE), then the rows
+    (their LLM cache cascades) and their Milvus vectors.
+    """
+    db = getattr(rag.text_chunks, "db", None)
+    if db is None:
+        return 0
+    from lightrag.kg.postgres_impl import to_uuid
+
+    rows = await db.query(
+        "SELECT id FROM tbl_lightrag_document_chunk WHERE document_id = $1",
+        [to_uuid(document_id)],
+        multirows=True,
+    )
+    keep = {chunk_id.removeprefix("chunk-") for chunk_id in keep_chunk_ids}
+    stale_ids = [str(row["id"]) for row in rows or [] if str(row["id"]) not in keep]
+    if not stale_ids:
+        return 0
+    for table in ("tbl_chunk_entity", "tbl_chunk_relation"):
+        await db.execute(f"DELETE FROM {table} WHERE chunk_id = ANY($1::uuid[])", [stale_ids])
+    await db.execute(
+        "DELETE FROM tbl_lightrag_document_chunk WHERE document_id = $1 AND id = ANY($2::uuid[])",
+        [to_uuid(document_id), stale_ids],
+    )
+    await rag.chunks_vdb.delete([f"chunk-{chunk_id}" for chunk_id in stale_ids])
+    logger.info(
+        "[Pipeline] Deleted stale general chunks doc_id=%s stale=%s kept=%s",
+        document_id,
+        len(stale_ids),
+        len(keep),
+    )
+    return len(stale_ids)
+
+
 async def _read_s3_text(object_key: str) -> str:
     import aioboto3
     from botocore.exceptions import ClientError
@@ -556,6 +597,8 @@ async def run_chunking_stage(event: PipelineStageEvent, context: Any) -> StageRe
         raise ValueError(f"No chunks generated for doc_id={event.doc_id}")
 
     chunk_ids = list(chunks.keys())
+    if str(doc_type).strip().lower() != "legal" and event.generation_id is None:
+        await _delete_stale_general_chunks(rag, event.doc_id, chunk_ids)
     await rag.text_chunks.upsert(chunks)
     if (
         str(doc_type).strip().lower() == "legal"

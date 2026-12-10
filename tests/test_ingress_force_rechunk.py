@@ -167,28 +167,44 @@ def test_redelivered_event_after_kms_processed_is_still_skipped(monkeypatch):
     publish_mock.assert_not_awaited()
 
 
-def test_general_doc_with_finalized_run_keeps_doc_id_run(monkeypatch):
-    adapter = _make_adapter(monkeypatch, run_finalized=True)
-    monkeypatch.setattr(ingress, "is_terminal_status", AsyncMock(return_value=False))
-    publish_mock = AsyncMock()
-    monkeypatch.setattr(ingress, "publish_pipeline_event", publish_mock)
-
-    event = KmsEvent.model_validate(
+def _general_event(**extra) -> KmsEvent:
+    return KmsEvent.model_validate(
         {
             "documentId": "doc-uuid-1",
             "workspaceId": "ws-1",
             "documentName": "report.pdf",
             "status": "CHUNKING",
             "docType": "general",
+            **extra,
         }
     )
-    asyncio.run(adapter.process_message("kms.doc.chunking", event))
+
+
+def test_redispatched_general_doc_after_finalized_run_creates_fresh_run(monkeypatch):
+    adapter = _make_adapter(monkeypatch, run_finalized=True)
+    monkeypatch.setattr(ingress, "is_terminal_status", AsyncMock(return_value=False))
+    publish_mock = AsyncMock()
+    monkeypatch.setattr(ingress, "publish_pipeline_event", publish_mock)
+
+    asyncio.run(adapter.process_message("kms.doc.chunking", _general_event()))
 
     publish_mock.assert_awaited_once()
     pipeline_event = publish_mock.await_args.args[3]
+    assert pipeline_event.run_id.startswith("doc-uuid-1-rechunk-")
+    assert pipeline_event.metadata["force_rechunk"] is True
+
+
+def test_first_general_chunking_keeps_doc_id_run(monkeypatch):
+    adapter = _make_adapter(monkeypatch, completed_stages=("extraction",))
+    monkeypatch.setattr(ingress, "is_terminal_status", AsyncMock(return_value=False))
+    publish_mock = AsyncMock()
+    monkeypatch.setattr(ingress, "publish_pipeline_event", publish_mock)
+
+    asyncio.run(adapter.process_message("kms.doc.chunking", _general_event()))
+
+    pipeline_event = publish_mock.await_args.args[3]
     assert pipeline_event.run_id == "doc-uuid-1"
     assert pipeline_event.metadata["force_rechunk"] is False
-    adapter.coordinator.are_stages_complete.assert_not_awaited()
 
 
 def test_finalized_check_failure_falls_back_to_doc_id_run(monkeypatch):

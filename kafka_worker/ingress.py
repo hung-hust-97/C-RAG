@@ -209,10 +209,10 @@ class IngressAdapter:
         if terminal and not force_rechunk:
             logger.info(f"Skipping event for {doc_id} as it is already terminal")
             return
-        # KMS commits the new EXTRACTING/CHUNKING status before publishing, so a legal document it dispatches
+        # KMS commits the new EXTRACTING/CHUNKING status before publishing, so a document it dispatches
         # again is not terminal here even though C-RAG already ran run_id == doc_id; the runner would then
         # drop the event as a finalized run or a completed-stage replay.
-        redispatched = is_legal and not terminal and await self._run_already_did(doc_id, stage_name)
+        redispatched = not terminal and await self._run_already_did(doc_id, stage_name)
         fresh_run = terminal or redispatched
         # A changed document that C-RAG already finished needs a fresh run: run_id == doc_id would hit the
         # completed stage rows; scripts/rechunk_legal_documents.py uses the same convention.

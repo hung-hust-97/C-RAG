@@ -162,6 +162,33 @@ SHARED_COLLECTIONS = {
     "general_relationships",
 }
 
+
+class MilvusBulkImportPendingError(RuntimeError):
+    """A Milvus import task was started but is not known to have finished.
+
+    The import may still land, so writing the same rows again through gRPC would leave
+    two copies of each id; callers re-raise instead of falling back.
+    """
+
+
+def _delete_ids_before_import(storage: Any, collection_name: str, rows: list[dict[str, Any]]) -> None:
+    """Milvus import only inserts, so rows already stored under the same ids would stay
+    next to the imported ones as duplicate primary keys. Delete them first; the import
+    gets a later timestamp, so the delete does not touch the imported rows."""
+    ids_by_workspace: dict[str, list[str]] = {}
+    for row in rows:
+        ids_by_workspace.setdefault(str(row["workspace_id"]), []).append(str(row["id"]))
+    for workspace_id, ids in ids_by_workspace.items():
+        for i in range(0, len(ids), 1000):
+            id_list = ", ".join(f'"{x}"' for x in ids[i : i + 1000])
+            delete_filter = f'id in [{id_list}] and workspace_id == "{workspace_id}"'
+            storage._milvus_call(
+                "delete",
+                lambda client, f=delete_filter: client.delete(
+                    collection_name=collection_name, filter=f
+                ),
+            )
+
 # Default max payload size per Milvus upsert batch (bytes).
 # Milvus streamingnode writes each upsert as a single WAL message to Kafka.
 # Kafka default message.max.bytes is 1 MB (1,048,576 bytes).
@@ -2532,7 +2559,9 @@ class MilvusVectorDBStorage(BaseVectorStorage):
         for col_name, col_data in col_groups.items():
             if not col_data:
                 continue
-                
+
+            await asyncio.to_thread(_delete_ids_before_import, self, col_name, col_data)
+
             json_payload = {"rows": col_data}
             file_content = json.dumps(json_payload).encode("utf-8")
             object_key = f"bulk_insert/{col_name}_{uuid.uuid4().hex}.json"
@@ -2617,7 +2646,11 @@ class MilvusVectorDBStorage(BaseVectorStorage):
                         else:
                             # Tắt cơ chế xoá file khi bulk-insert thất bại (User requested)
                             logger.info(f"Bulk insert incomplete or failed (state={final_state_str}). File retained in MinIO: {bucket_name}/{obj_key}")
-                        return "completed" in final_state_str or getattr(state_obj, "state", -1) == 6
+                        if "completed" in final_state_str or getattr(state_obj, "state", -1) == 6:
+                            return "completed"
+                        if "failed" in final_state_str or getattr(state_obj, "state", -1) in (7, 8):
+                            return "failed"
+                        return "unknown"
                     finally:
                         try:
                             await asyncio.to_thread(connections.disconnect, poll_alias)
@@ -2626,18 +2659,23 @@ class MilvusVectorDBStorage(BaseVectorStorage):
                             
                 wait_seconds = _get_env_int("MILVUS_BULK_INSERT_WAIT_SECONDS", 1800)
                 try:
-                    imported = await asyncio.wait_for(
+                    outcome = await asyncio.wait_for(
                         _poll_and_cleanup(
                             task_id, session, endpoint_url, access_key, secret_key, bucket, object_key
                         ),
                         timeout=wait_seconds,
                     )
                 except asyncio.TimeoutError:
-                    imported = False
-                if not imported:
+                    outcome = "unknown"
+                if outcome == "failed":
                     raise RuntimeError(
-                        f"Milvus bulk insert task {task_id} into {col_name} did not complete "
-                        f"within {wait_seconds}s; falling back to gRPC upsert"
+                        f"Milvus bulk insert task {task_id} into {col_name} failed; "
+                        f"falling back to gRPC upsert"
+                    )
+                if outcome != "completed":
+                    raise MilvusBulkImportPendingError(
+                        f"Milvus bulk insert task {task_id} into {col_name} did not finish "
+                        f"within {wait_seconds}s; not writing the rows again while it may still land"
                     )
             finally:
                 connections.disconnect(conn_alias)
@@ -2661,6 +2699,8 @@ class MilvusVectorDBStorage(BaseVectorStorage):
                 )
                 try:
                     return await self._bulk_upsert_impl(data)
+                except MilvusBulkImportPendingError:
+                    raise
                 except Exception as e:
                     logger.error(
                         f"[{self.workspace}] Bulk insert failed: {e}. "
@@ -2678,6 +2718,8 @@ class MilvusVectorDBStorage(BaseVectorStorage):
         """
         try:
             return await self._bulk_upsert_impl(data)
+        except MilvusBulkImportPendingError:
+            raise
         except Exception as e:
             logger.error(f"Milvus do_bulk_insert failed: {e}. Falling back to standard gRPC upsert.")
             return await self._upsert_grpc(data)

@@ -6,7 +6,7 @@ Does NOT wipe existing workspace KG. Reuses the exact extraction, hierarchy, mer
 
 Subcommands:
   plan               Read-only scope summary (deduplicated) for wave 1, structural pass, and stale link cleanup.
-  clean-stale-links  Delete tbl_chunk_entity rows pointing to detached chunks (legal_document_id IS NULL).
+  clean-stale-links  Unlink detached legal chunks and delete the graph only they supported.
   llm-wave1          Extract KG (LLM + rule + hierarchy) for active LLM-eligible rechunked chunks + no-KG LLM docs.
   structural-pass    Zero-LLM KG extraction (rule + hierarchy only) for non-LLM rechunked chunks.
 """
@@ -516,56 +516,98 @@ async def cmd_plan(args: argparse.Namespace) -> None:
 
 
 async def cmd_clean_stale_links(args: argparse.Namespace) -> None:
+    """Unlink detached legal chunks and delete the graph only they supported.
+
+    Same cleanup as the pipeline's legal finalize (lightrag.legal_document.stale_kg), for
+    chunks detached by scripts or by runs whose finalize cleanup failed. Idempotent: a
+    pruned chunk has no links left, so a rerun skips it.
+    """
+    from kafka_worker.helper.helpers import (
+        close_cached_rag_instances,
+        get_initialized_rag_instance,
+    )
+    from lightrag.legal_document.stale_kg import prune_detached_legal_chunk_kg
+
     conn = await _pg()
-    await conn.execute("SET statement_timeout = '600s'")
+    await conn.execute("SET statement_timeout = '3600s'")
+    # Parallel hash joins over the link tables exhausted the server's /dev/shm.
+    await conn.execute("SET max_parallel_workers_per_gather = 0")
     try:
-        lim_clause = f"LIMIT {int(args.limit_chunks)}" if args.limit_chunks > 0 else ""
         rows = await conn.fetch(
-            f"""
-            SELECT DISTINCT ce.chunk_id
-            FROM tbl_chunk_entity ce
-            JOIN tbl_lightrag_document_chunk dc ON dc.id = ce.chunk_id
+            """
+            SELECT DISTINCT x.workspace_id::text AS workspace_id, x.chunk_id::text AS chunk_id
+            FROM (
+                SELECT r.workspace_id, cr.chunk_id
+                FROM tbl_chunk_relation cr
+                JOIN tbl_lightrag_relation r ON r.id = cr.relation_id
+                UNION ALL
+                SELECT e.workspace_id, ce.chunk_id
+                FROM tbl_chunk_entity ce
+                JOIN tbl_lightrag_entity e ON e.id = ce.entity_id
+            ) x
+            JOIN tbl_lightrag_document_chunk dc ON dc.id = x.chunk_id
+            JOIN tbl_workspace w ON w.id = x.workspace_id AND w.is_legal_document_workspace
             WHERE dc.legal_document_id IS NULL AND dc.document_id IS NULL
-            {lim_clause}
             """
         )
-        chunk_ids = [r["chunk_id"] for r in rows]
-
-        if args.dry_run:
-            row_cnt = int(
-                await conn.fetchval(
-                    "SELECT count(*) FROM tbl_chunk_entity WHERE chunk_id = ANY($1::uuid[])",
-                    chunk_ids,
-                )
-                or 0
-            ) if chunk_ids else 0
-            print(
-                f"[DRY-RUN clean-stale-links] detached_chunks_with_links={len(chunk_ids)} "
-                f"tbl_chunk_entity_rows_to_delete={row_cnt}",
-                flush=True,
-            )
-            return
-
-        deleted_total = 0
-        t0 = time.perf_counter()
-        bsize = max(1, int(args.batch_size))
-        for off in range(0, len(chunk_ids), bsize):
-            batch = chunk_ids[off : off + bsize]
-            async with conn.transaction():
-                res = await conn.execute(
-                    "DELETE FROM tbl_chunk_entity WHERE chunk_id = ANY($1::uuid[])",
-                    batch,
-                )
-            deleted = int(res.split()[-1])
-            deleted_total += deleted
-            print(
-                f"[clean-stale-links] chunks={min(off + bsize, len(chunk_ids))}/{len(chunk_ids)} "
-                f"deleted_rows={deleted_total} elapsed_s={time.perf_counter() - t0:.1f}",
-                flush=True,
-            )
-        print(f"DONE clean-stale-links deleted_rows={deleted_total}", flush=True)
     finally:
         await conn.close()
+
+    chunks_by_ws: dict[str, list[str]] = defaultdict(list)
+    for row in rows:
+        chunks_by_ws[row["workspace_id"]].append(row["chunk_id"])
+    if args.workspace:
+        chunks_by_ws = {
+            ws: ids for ws, ids in chunks_by_ws.items() if ws.startswith(args.workspace)
+        }
+    for ws in chunks_by_ws:
+        chunks_by_ws[ws].sort()
+        if args.limit_chunks > 0:
+            chunks_by_ws[ws] = chunks_by_ws[ws][: args.limit_chunks]
+    print(
+        f"[clean-stale-links] workspaces={len(chunks_by_ws)} "
+        f"detached_chunks_with_links={sum(len(v) for v in chunks_by_ws.values())}",
+        flush=True,
+    )
+    if args.dry_run:
+        for ws, ids in sorted(chunks_by_ws.items()):
+            print(f"[DRY-RUN clean-stale-links] ws={ws[:8]} chunks={len(ids)}", flush=True)
+        return
+
+    context = StageExecutionContext(
+        artifact_store=None,
+        coordinator=None,
+        rag_factory=get_initialized_rag_instance,
+    )
+    totals: dict[str, int] = defaultdict(int)
+    t0 = time.perf_counter()
+    try:
+        for ws, ids in sorted(chunks_by_ws.items()):
+            rag = await get_rag_for_event(
+                context,
+                _build_bulk_stage_event(ws, "clean-stale-links", 0, StageName.KG_EMBEDDING),
+                profile=StageName.KG_EMBEDDING,
+            )
+            bsize = max(1, int(args.batch_size))
+            for off in range(0, len(ids), bsize):
+                stats = await prune_detached_legal_chunk_kg(
+                    rag.text_chunks.db,
+                    ws,
+                    ids[off : off + bsize],
+                    rag.chunk_entity_relation_graph,
+                    rag.relationships_vdb,
+                    rag.entities_vdb,
+                )
+                for key, value in stats.items():
+                    totals[key] += value
+                print(
+                    f"[clean-stale-links] ws={ws[:8]} chunks={min(off + bsize, len(ids))}/{len(ids)} "
+                    f"totals={dict(totals)} elapsed_s={time.perf_counter() - t0:.1f}",
+                    flush=True,
+                )
+    finally:
+        await close_cached_rag_instances()
+    print(f"DONE clean-stale-links {dict(totals)}", flush=True)
 
 
 async def cmd_llm_wave1(args: argparse.Namespace) -> None:
@@ -702,8 +744,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_plan = sub.add_parser("plan", help="Read-only scope summary")
     _add_common_args(p_plan)
 
-    p_clean = sub.add_parser("clean-stale-links", help="Delete stale tbl_chunk_entity links")
-    p_clean.add_argument("--batch-size", type=int, default=20_000)
+    p_clean = sub.add_parser(
+        "clean-stale-links",
+        help="Unlink detached legal chunks and delete the graph only they supported",
+    )
+    p_clean.add_argument("--batch-size", type=int, default=500, help="chunks per transaction")
+    p_clean.add_argument("--workspace", default="", help="workspace id prefix")
     p_clean.add_argument("--limit-chunks", type=int, default=0)
     p_clean.add_argument("--dry-run", action="store_true")
 

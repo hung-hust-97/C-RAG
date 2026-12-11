@@ -18,6 +18,8 @@ from kafka_worker.config import (
 from kafka_worker.models import KmsEvent
 from kafka_worker.partitioned_publish import publish_pipeline_event
 
+from lightrag.legal_document.stale_kg import prune_detached_legal_chunk_kg
+
 from .common import get_rag_for_event
 
 
@@ -340,9 +342,9 @@ async def _delete_orphaned_stale_entities(
 
     Chunking records the entities its deleted chunks were linked to. By now this run's
     KG links are written, so the candidates that are now orphaned are removed from
-    tbl_lightrag_entity (their relations cascade) and then from Neo4j. Postgres goes
-    first in one statement: if it refuses (a link appeared meanwhile), Neo4j is left
-    untouched. Only these candidates are checked, not the whole workspace, so entities
+    tbl_lightrag_entity (their relations cascade), then from Neo4j and Milvus. Postgres
+    goes first in one statement: if it refuses (a link appeared meanwhile), Neo4j and
+    Milvus are left untouched. Only these candidates are checked, not the whole workspace, so entities
     another document is still writing are left alone.
     """
     artifact_uri = event.metadata.get("stale_entities_artifact_uri")
@@ -353,16 +355,26 @@ async def _delete_orphaned_stale_entities(
     if not candidate_ids:
         return 0
 
-    rag = await get_rag_for_event(context, event, profile=StageName.FINALIZE.value)
+    # kg_embedding is the profile that opens the entity and relationship vector stores.
+    rag = await get_rag_for_event(context, event, profile=StageName.KG_EMBEDDING.value)
     db = rag.text_chunks.db
+    # The outer SELECT still sees the relations the delete cascades into.
     deleted = await db.query(
-        f"DELETE FROM tbl_lightrag_entity e {_ORPHANED_CANDIDATES_WHERE} RETURNING e.name",
+        f"WITH gone AS (DELETE FROM tbl_lightrag_entity e {_ORPHANED_CANDIDATES_WHERE} "
+        "RETURNING e.id, e.name) "
+        "SELECT g.id, g.name, ARRAY(SELECT r.id::text FROM tbl_lightrag_relation r "
+        "WHERE r.source_entity_id = g.id OR r.target_entity_id = g.id) AS relation_ids "
+        "FROM gone g",
         [candidate_ids],
         multirows=True,
     )
     if not deleted:
         return 0
     await rag.chunk_entity_relation_graph.remove_nodes([row["name"] for row in deleted])
+    await rag.entities_vdb.delete([f"ent-{row['id']}" for row in deleted])
+    relation_ids = sorted({rid for row in deleted for rid in row["relation_ids"] or []})
+    if relation_ids:
+        await rag.relationships_vdb.delete([f"rel-{rid}" for rid in relation_ids])
     logger.info(
         "[Pipeline] Deleted orphaned entities doc_id=%s run_id=%s candidates=%s deleted=%s",
         event.doc_id,
@@ -371,6 +383,33 @@ async def _delete_orphaned_stale_entities(
         len(deleted),
     )
     return len(deleted)
+
+
+async def _prune_detached_legal_chunk_kg(
+    event: PipelineStageEvent, context: Any
+) -> dict[str, int] | None:
+    """Delete the graph only the chunks a legal re-chunk detached supported.
+
+    Runs after this run's graph is merged, so relations and entities the new chunks
+    produce again are linked to them by now and stay. On failure Postgres rolls back
+    and the links remain for scripts/extract_rechunk_kg.py clean-stale-links.
+    """
+    artifact_uri = event.metadata.get("detached_chunks_artifact_uri")
+    if not artifact_uri or event.generation_id is not None:
+        return None
+    rows = await context.artifact_store.read_jsonl(artifact_uri)
+    chunk_ids = sorted({str(row["chunk_id"]) for row in rows if row.get("chunk_id")})
+    if not chunk_ids:
+        return None
+    rag = await get_rag_for_event(context, event, profile=StageName.KG_EMBEDDING.value)
+    return await prune_detached_legal_chunk_kg(
+        rag.text_chunks.db,
+        str(event.workspace_id),
+        chunk_ids,
+        rag.chunk_entity_relation_graph,
+        rag.relationships_vdb,
+        rag.entities_vdb,
+    )
 
 
 def _build_failed_result(
@@ -432,6 +471,17 @@ async def run_finalize_stage(event: PipelineStageEvent, context: Any) -> StageRe
         except Exception as exc:
             logger.warning(
                 "[Pipeline] Failed to delete orphaned entities for run_id=%s doc_id=%s: %s",
+                event.run_id,
+                event.doc_id,
+                exc,
+            )
+    if doc_type == "legal" and getattr(context, "artifact_store", None):
+        try:
+            await _prune_detached_legal_chunk_kg(event, context)
+        except Exception as exc:
+            logger.warning(
+                "[Pipeline] Failed to prune the graph of detached legal chunks for "
+                "run_id=%s doc_id=%s: %s",
                 event.run_id,
                 event.doc_id,
                 exc,

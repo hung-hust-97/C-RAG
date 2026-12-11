@@ -134,20 +134,21 @@ def _compute_chunk_id(content: str, event: PipelineStageEvent) -> str:
 
 async def _detach_stale_legal_chunks(
     rag: Any, legal_document_id: int, keep_chunk_ids: list[str]
-) -> int:
+) -> list[str]:
     """Detach chunks of a legal document that a re-chunk no longer produces.
 
     Chunk ids are content hashes, so re-chunking a document with different content
     leaves the previous chunks behind. Their Milvus vectors are deleted so search stops
     returning them, but the tbl_lightrag_document_chunk rows are kept with
     legal_document_id = NULL: KMS joins on legal_document_id (so they drop out of
-    search) while tbl_chunk_entity / tbl_chunk_relation links survive. Deleting the rows
-    would let KMS deleteOrphanedEntities wipe the workspace KG on the next delete.
-    Milvus ids are ``chunk-<uuid>`` and the table stores the same uuid.
+    search). Milvus ids are ``chunk-<uuid>`` and the table stores the same uuid.
+
+    Returns the detached chunk ids. Once this run's graph is merged, finalize unlinks
+    them and deletes the graph only they supported (lightrag.legal_document.stale_kg).
     """
     db = getattr(rag.text_chunks, "db", None)
     if db is None:
-        return 0
+        return []
     rows = await db.query(
         "SELECT id FROM tbl_lightrag_document_chunk WHERE legal_document_id = $1",
         [int(legal_document_id)],
@@ -156,7 +157,7 @@ async def _detach_stale_legal_chunks(
     keep = {chunk_id.removeprefix("chunk-") for chunk_id in keep_chunk_ids}
     stale_ids = [str(row["id"]) for row in rows or [] if str(row["id"]) not in keep]
     if not stale_ids:
-        return 0
+        return []
     await db.execute(
         "UPDATE tbl_lightrag_document_chunk SET legal_document_id = NULL, update_time = NOW() "
         "WHERE legal_document_id = $1 AND id = ANY($2::uuid[])",
@@ -169,7 +170,7 @@ async def _detach_stale_legal_chunks(
         len(stale_ids),
         len(keep),
     )
-    return len(stale_ids)
+    return stale_ids
 
 
 async def _delete_stale_general_chunks(
@@ -608,6 +609,7 @@ async def run_chunking_stage(event: PipelineStageEvent, context: Any) -> StageRe
 
     chunk_ids = list(chunks.keys())
     stale_entity_ids: list[str] = []
+    detached_chunk_ids: list[str] = []
     if str(doc_type).strip().lower() != "legal" and event.generation_id is None:
         stale_entity_ids = await _delete_stale_general_chunks(rag, event.doc_id, chunk_ids)
     await rag.text_chunks.upsert(chunks)
@@ -616,7 +618,9 @@ async def run_chunking_stage(event: PipelineStageEvent, context: Any) -> StageRe
         and legal_document_id
         and event.generation_id is None
     ):
-        await _detach_stale_legal_chunks(rag, legal_document_id, chunk_ids)
+        detached_chunk_ids = await _detach_stale_legal_chunks(
+            rag, legal_document_id, chunk_ids
+        )
     metadata = {}
     if status_doc is not None:
         metadata = _status_get(status_doc, "metadata", {})
@@ -671,6 +675,16 @@ async def run_chunking_stage(event: PipelineStageEvent, context: Any) -> StageRe
             metadata={"doc_id": event.doc_id, "workspace_id": event.workspace_id},
         )
         stale_entities_metadata["stale_entities_artifact_uri"] = stale_entities_artifact.uri
+    if detached_chunk_ids:
+        detached_chunks_artifact = await context.artifact_store.write_jsonl(
+            run_id=event.run_id,
+            stage=event.stage_name,
+            name=f"{event.doc_id}.detached-chunks.jsonl",
+            rows=[{"chunk_id": chunk_id} for chunk_id in detached_chunk_ids],
+            kind="detached_chunks",
+            metadata={"doc_id": event.doc_id, "workspace_id": event.workspace_id},
+        )
+        stale_entities_metadata["detached_chunks_artifact_uri"] = detached_chunks_artifact.uri
 
     chunk_embedding_shard_size = _env_int("PIPELINE_CHUNK_EMBEDDING_SHARD_SIZE", 512)
     if event.debug_sync or context.debug_sync:

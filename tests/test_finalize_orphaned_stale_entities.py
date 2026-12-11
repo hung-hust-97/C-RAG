@@ -37,19 +37,25 @@ def _context_and_rag(deleted_rows):
     rag.text_chunks.db.query = AsyncMock(return_value=deleted_rows)
     rag.text_chunks.db.execute = AsyncMock()
     rag.chunk_entity_relation_graph.remove_nodes = AsyncMock()
+    rag.entities_vdb.delete = AsyncMock()
+    rag.relationships_vdb.delete = AsyncMock()
     return context, rag
 
 
+def _row(name, relation_ids=()):
+    return {"id": ORPHAN, "name": name, "relation_ids": list(relation_ids)}
+
+
 @pytest.mark.asyncio
-async def test_orphaned_candidates_are_deleted_in_postgres_then_neo4j():
-    context, rag = _context_and_rag([{"name": "Phòng Nhân sự"}])
+async def test_orphaned_candidates_are_deleted_in_postgres_then_neo4j_and_milvus():
+    deleted_row = _row("Phòng Nhân sự", ["rel-a", "rel-b"])
+    context, rag = _context_and_rag([deleted_row])
     order = []
-    rag.text_chunks.db.query.side_effect = (
-        lambda *a, **k: order.append("pg") or [{"name": "Phòng Nhân sự"}]
-    )
+    rag.text_chunks.db.query.side_effect = lambda *a, **k: order.append("pg") or [deleted_row]
     rag.chunk_entity_relation_graph.remove_nodes.side_effect = (
         lambda names: order.append("neo4j")
     )
+    rag.entities_vdb.delete.side_effect = lambda ids: order.append("milvus")
 
     with patch(
         "lightrag.pipeline.stages.finalize.get_rag_for_event",
@@ -61,13 +67,15 @@ async def test_orphaned_candidates_are_deleted_in_postgres_then_neo4j():
 
     assert deleted == 1
     context.artifact_store.read_jsonl.assert_awaited_once_with(URI)
-    assert order == ["pg", "neo4j"]
+    assert order == ["pg", "neo4j", "milvus"]
     delete_sql, delete_params = rag.text_chunks.db.query.await_args.args
-    assert delete_sql.startswith("DELETE FROM tbl_lightrag_entity e")
-    assert delete_sql.rstrip().endswith("RETURNING e.name")
+    assert delete_sql.startswith("WITH gone AS (DELETE FROM tbl_lightrag_entity e")
+    assert "RETURNING e.id, e.name" in delete_sql
     assert "tbl_chunk_entity" in delete_sql and "tbl_chunk_relation" in delete_sql
     assert delete_params == [[KEPT, ORPHAN]]
     rag.chunk_entity_relation_graph.remove_nodes.assert_awaited_once_with(["Phòng Nhân sự"])
+    rag.entities_vdb.delete.assert_awaited_once_with([f"ent-{ORPHAN}"])
+    rag.relationships_vdb.delete.assert_awaited_once_with(["rel-rel-a", "rel-rel-b"])
 
 
 @pytest.mark.asyncio
@@ -84,6 +92,7 @@ async def test_relinked_candidates_and_relation_endpoints_are_kept():
         ) == 0
 
     rag.chunk_entity_relation_graph.remove_nodes.assert_not_awaited()
+    rag.entities_vdb.delete.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -101,6 +110,7 @@ async def test_neo4j_is_untouched_when_postgres_refuses_the_delete():
             )
 
     rag.chunk_entity_relation_graph.remove_nodes.assert_not_awaited()
+    rag.entities_vdb.delete.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -117,7 +127,8 @@ async def test_run_without_stale_chunks_or_in_a_generation_checks_nothing():
 
 @pytest.mark.asyncio
 async def test_finalize_sweeps_general_orphans_before_cleaning_artifacts():
-    context, rag = _context_and_rag([{"name": "X"}])
+    context, rag = _context_and_rag([_row("X")])
+    rag.text_chunks.db.query.return_value = [_row("X")]
     calls = []
     context.artifact_store.read_jsonl.side_effect = (
         lambda uri: calls.append("read") or [{"entity_id": ORPHAN}]

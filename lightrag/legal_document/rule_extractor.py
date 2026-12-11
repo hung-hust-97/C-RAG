@@ -35,17 +35,196 @@ DATE_RE = re.compile(
     r"ngày\s+(?P<day>\d{1,2})\s+tháng\s+(?P<month>\d{1,2})\s+năm\s+(?P<year>\d{4})",
     re.IGNORECASE,
 )
-AUTHORITY_RE = re.compile(
-    r"\b("
-    r"Quốc hội|Ủy ban thường vụ Quốc hội|Chính phủ|Thủ tướng Chính phủ|"
-    r"Tòa án nhân dân tối cao|Viện kiểm sát nhân dân tối cao|"
-    r"Ngân hàng Nhà nước Việt Nam|"
-    r"Bộ\s+(?!luật\b)[A-ZÀ-ỸĐ][A-Za-zÀ-ỹĐđ\s\-]{2,80}|"
-    r"Ủy ban nhân dân\s+[A-Za-zÀ-ỹĐđ\s\-]{2,80}|"
-    r"Hội đồng nhân dân\s+[A-Za-zÀ-ỹĐđ\s\-]{2,80}"
-    r")\b",
-    re.IGNORECASE,
+# Issuing authorities are recognised from closed lists only. A pattern such as
+# "Bộ <words>" cannot tell where a name ends ("Bộ Tài chính hướng dẫn …") and, being
+# case-insensitive, also matched "bộ phận …" or "toàn bộ …".
+_CENTRAL_AUTHORITIES = (
+    "Quốc hội",
+    "Ủy ban thường vụ Quốc hội",
+    "Chủ tịch nước",
+    "Chính phủ",
+    "Thủ tướng Chính phủ",
+    "Văn phòng Chính phủ",
+    "Thanh tra Chính phủ",
+    "Tòa án nhân dân tối cao",
+    "Hội đồng Thẩm phán Tòa án nhân dân tối cao",
+    "Viện kiểm sát nhân dân tối cao",
+    "Kiểm toán nhà nước",
+    "Ngân hàng Nhà nước Việt Nam",
+    "Ngân hàng Nhà nước",
+    "Ủy ban Dân tộc",
+    "Ủy ban Chứng khoán Nhà nước",
+    "Bảo hiểm xã hội Việt Nam",
+    "Tổng cục Thuế",
+    "Tổng cục Hải quan",
+    "Bộ Chính trị",
 )
+
+# Abbreviations used in running text, mapped to the full name.
+_MINISTRY_ABBREVIATIONS = {
+    "Bộ GTVT": "Bộ Giao thông vận tải",
+    "Bộ GDĐT": "Bộ Giáo dục và Đào tạo",
+    "Bộ GD&ĐT": "Bộ Giáo dục và Đào tạo",
+    "Bộ LĐTBXH": "Bộ Lao động - Thương binh và Xã hội",
+    "Bộ LĐ-TB&XH": "Bộ Lao động - Thương binh và Xã hội",
+    "Bộ VHTTDL": "Bộ Văn hóa, Thể thao và Du lịch",
+    "Bộ VH,TT&DL": "Bộ Văn hóa, Thể thao và Du lịch",
+    "Bộ TNMT": "Bộ Tài nguyên và Môi trường",
+    "Bộ TN&MT": "Bộ Tài nguyên và Môi trường",
+    "Bộ KHĐT": "Bộ Kế hoạch và Đầu tư",
+    "Bộ KH&ĐT": "Bộ Kế hoạch và Đầu tư",
+    "Bộ KHCN": "Bộ Khoa học và Công nghệ",
+    "Bộ KH&CN": "Bộ Khoa học và Công nghệ",
+    "Bộ TTTT": "Bộ Thông tin và Truyền thông",
+    "Bộ TT&TT": "Bộ Thông tin và Truyền thông",
+    "Bộ NNPTNT": "Bộ Nông nghiệp và Phát triển nông thôn",
+    "Bộ NN&PTNT": "Bộ Nông nghiệp và Phát triển nông thôn",
+}
+
+# Ministries, current and former, without the leading "Bộ".
+_MINISTRIES = (
+    "Quốc phòng",
+    "Công an",
+    "Ngoại giao",
+    "Nội vụ",
+    "Tư pháp",
+    "Kế hoạch và Đầu tư",
+    "Tài chính",
+    "Công Thương",
+    "Nông nghiệp và Phát triển nông thôn",
+    "Nông nghiệp và Môi trường",
+    "Giao thông vận tải",
+    "Xây dựng",
+    "Tài nguyên và Môi trường",
+    "Thông tin và Truyền thông",
+    "Lao động - Thương binh và Xã hội",
+    "Văn hóa, Thể thao và Du lịch",
+    "Khoa học và Công nghệ",
+    "Giáo dục và Đào tạo",
+    "Y tế",
+    "Dân tộc và Tôn giáo",
+    "Thương mại",
+    "Công nghiệp",
+    "Thủy sản",
+    "Bưu chính, Viễn thông",
+    "Văn hóa - Thông tin",
+    "Khoa học, Công nghệ và Môi trường",
+    "Lâm nghiệp",
+    "Thủy lợi",
+    "Năng lượng",
+    "Giao thông và Bưu điện",
+    "Lao động",
+    "Giáo dục",
+    "Văn hóa",
+    "Nông nghiệp",
+)
+
+# Provinces and centrally governed cities, current and former.
+_CITIES = ("Hà Nội", "Hồ Chí Minh", "Hải Phòng", "Đà Nẵng", "Cần Thơ", "Huế")
+_PROVINCES = (
+    "An Giang", "Bà Rịa - Vũng Tàu", "Bạc Liêu", "Bắc Giang", "Bắc Kạn", "Bắc Ninh",
+    "Bến Tre", "Bình Dương", "Bình Định", "Bình Phước", "Bình Thuận", "Cà Mau",
+    "Cao Bằng", "Đắk Lắk", "Đắk Nông", "Điện Biên", "Đồng Nai", "Đồng Tháp", "Gia Lai",
+    "Hà Giang", "Hà Nam", "Hà Tĩnh", "Hải Dương", "Hậu Giang", "Hòa Bình", "Hưng Yên",
+    "Khánh Hòa", "Kiên Giang", "Kon Tum", "Lai Châu", "Lâm Đồng", "Lạng Sơn", "Lào Cai",
+    "Long An", "Nam Định", "Nghệ An", "Ninh Bình", "Ninh Thuận", "Phú Thọ", "Phú Yên",
+    "Quảng Bình", "Quảng Nam", "Quảng Ngãi", "Quảng Ninh", "Quảng Trị", "Sóc Trăng",
+    "Sơn La", "Tây Ninh", "Thái Bình", "Thái Nguyên", "Thanh Hóa", "Thừa Thiên Huế",
+    "Tiền Giang", "Trà Vinh", "Tuyên Quang", "Vĩnh Long", "Vĩnh Phúc", "Yên Bái",
+    "Hà Tây", "Hà Sơn Bình", "Hà Nam Ninh", "Hải Hưng", "Hà Bắc", "Vĩnh Phú",
+    "Nghệ Tĩnh", "Bình Trị Thiên", "Nghĩa Bình", "Phú Khánh", "Thuận Hải", "Sông Bé",
+    "Minh Hải", "Cửu Long", "Bắc Thái", "Hà Tuyên", "Hoàng Liên Sơn",
+    "Quảng Nam - Đà Nẵng", "Gia Lai - Kon Tum",
+)
+
+# Old and new tone-mark placement ("Hoà" / "Hòa", "Uỷ" / "Ủy").
+_TONE_PLACEMENT = {
+    "oà": "òa", "oá": "óa", "oả": "ỏa", "oã": "õa", "oạ": "ọa",
+    "oè": "òe", "oé": "óe", "oẻ": "ỏe", "oẽ": "õe", "oẹ": "ọe",
+    "uỳ": "ùy", "uý": "úy", "uỷ": "ủy", "uỹ": "ũy", "uỵ": "ụy",
+}
+
+
+def _authority_key(text: str) -> str:
+    # Commas and dashes are interchangeable in authority names ("Bộ Khoa học, Công nghệ
+    # và Môi trường" / "Bộ Khoa học - Công nghệ và Môi trường").
+    key = re.sub(r"\s*[-–,]\s*", " - ", text)
+    key = re.sub(r"\s+", " ", key).strip().casefold()
+    for old, new in _TONE_PLACEMENT.items():
+        key = key.replace(old, new)
+    return key
+
+
+def _authority_names() -> list[str]:
+    names = list(_CENTRAL_AUTHORITIES) + [f"Bộ {name}" for name in _MINISTRIES]
+    for council in ("Ủy ban nhân dân", "Hội đồng nhân dân"):
+        names += [f"{council} thành phố {city}" for city in _CITIES]
+        names += [f"{council} tỉnh {province}" for province in _PROVINCES]
+    return names
+
+
+def _tone_flexible(text: str) -> str:
+    """Regex for text in any tone placement, whitespace (line breaks in headers), and a
+    dash or a comma between name parts."""
+    reverse = {new: old for old, new in _TONE_PLACEMENT.items()}
+    out, i = [], 0
+    while i < len(text):
+        pair = text[i : i + 2].lower()
+        if pair in reverse:
+            out.append(f"(?:{re.escape(pair)}|{re.escape(reverse[pair])})")
+            i += 2
+            continue
+        char = text[i]
+        if char in "-–,":
+            out.append(r"\s*[-–,]\s*")
+        elif char == " ":
+            out.append(r"\s+")
+        else:
+            out.append(re.escape(char))
+        i += 1
+    return "".join(out)
+
+
+def _first_word_forms(word: str) -> set[str]:
+    """The first word must be in title or upper case ("Bộ", "BỘ"; never "bộ")."""
+    forms = {word, word.upper()}
+    for old, new in _TONE_PLACEMENT.items():
+        if new in word.lower():
+            variant = word.lower().replace(new, old)
+            forms |= {variant[0].upper() + variant[1:], variant.upper()}
+    return forms
+
+
+def _build_authority_regex(names: list[str]) -> re.Pattern[str]:
+    # One branch per first word keeps the scan fast: most positions fail on that word.
+    rests_by_first: dict[str, list[str]] = {}
+    for name in names:
+        first, _, rest = name.partition(" ")
+        rests_by_first.setdefault(first, []).append(rest)
+    branches = []
+    for first, rests in sorted(rests_by_first.items()):
+        head = "(?:" + "|".join(re.escape(f) for f in sorted(_first_word_forms(first))) + ")"
+        tails = "|".join(_tone_flexible(r) for r in sorted(rests, key=len, reverse=True))
+        branches.append(head + r"\s+(?i:" + tails + ")")
+    return re.compile(r"(?<!\w)(?:" + "|".join(branches) + r")(?!\w)")
+
+
+_AUTHORITY_BY_KEY = {_authority_key(name): name for name in _authority_names()}
+_AUTHORITY_BY_KEY.update(
+    {_authority_key(alias): name for alias, name in _MINISTRY_ABBREVIATIONS.items()}
+)
+AUTHORITY_RE = _build_authority_regex(_authority_names() + list(_MINISTRY_ABBREVIATIONS))
+
+
+def find_legal_authorities(text: str) -> list[str]:
+    """Canonical names of the issuing authorities the text names, in order, once each."""
+    found: list[str] = []
+    for match in AUTHORITY_RE.finditer(text or ""):
+        name = _AUTHORITY_BY_KEY.get(_authority_key(match.group(0)))
+        if name and name not in found:
+            found.append(name)
+    return found
+
 
 DOMAIN_KEYWORDS = {
     "doanh nghiệp": "Doanh nghiệp",
@@ -331,10 +510,9 @@ def extract_legal_rule_entities(
                 metadata=metadata,
             )
 
-    authority_names = []
-    for match in AUTHORITY_RE.finditer(text):
-        authority_name = _normalize_space(match.group(1))
-        authority_names.append(authority_name)
+    # Only authorities are recorded: which of them issued which cited document cannot be
+    # read from a chunk, so no ISSUES relation is derived here.
+    for authority_name in find_legal_authorities(text):
         _add_entity(
             entities,
             seen_entities,
@@ -343,18 +521,6 @@ def extract_legal_rule_entities(
             description="Cơ quan hoặc chủ thể có thẩm quyền được nhận diện bằng quy tắc.",
             metadata={**metadata, "issuing_authority": authority_name},
         )
-
-    for authority_name in authority_names:
-        for doc_name in document_names:
-            _add_relation(
-                relations,
-                seen_relations,
-                source=authority_name,
-                target=doc_name,
-                relation_type="ISSUES",
-                description=f"{authority_name} có liên quan thẩm quyền ban hành {doc_name}.",
-                metadata=metadata,
-            )
 
     for match in DATE_RE.finditer(text):
         iso_date = _date_to_iso(

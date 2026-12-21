@@ -18,6 +18,8 @@ from openai import (
     APITimeoutError,
     BadRequestError,
 )
+from openai.lib._pydantic import to_strict_json_schema
+from pydantic import BaseModel
 from tenacity import (
     retry,
     stop_after_attempt,
@@ -77,12 +79,46 @@ class InvalidResponseError(Exception):
     pass
 
 
+class StructuredOutputLengthError(Exception):
+    """Structured output was cut off by the token limit (not retried)."""
+
+
 # Module-level cache for tiktoken encodings
 _TIKTOKEN_ENCODING_CACHE: dict[str, Any] = {}
 _CONTEXT_LIMIT_RETRY_BUFFER = 1000
 _CONTEXT_LIMIT_LOW_HEADROOM = 50
 _CONTEXT_LIMIT_MIN_OUTPUT_TOKENS = 100
 _OPENAI_BAD_REQUEST_MAX_ATTEMPTS = 5
+# vLLM: send pydantic response_format as structured_outputs instead of
+# chat.completions.parse; disable_any_whitespace reduces the free whitespace
+# that lets models loop (vLLM 0.19 still allows some of it).
+_VLLM_STRUCTURED_OUTPUTS = os.getenv(
+    "OPENAI_LLM_VLLM_STRUCTURED_OUTPUTS", "false"
+).strip().lower() in ("1", "true", "yes")
+
+
+def _pop_vllm_structured_output_model(
+    kwargs: dict[str, Any],
+) -> type[BaseModel] | None:
+    """Move a pydantic response_format into vLLM structured_outputs.
+
+    Returns the model class when the request was rewritten, otherwise None.
+    """
+    response_format = kwargs.get("response_format")
+    if not (
+        _VLLM_STRUCTURED_OUTPUTS
+        and isinstance(response_format, type)
+        and issubclass(response_format, BaseModel)
+    ):
+        return None
+    kwargs.pop("response_format")
+    extra_body = dict(kwargs.get("extra_body") or {})
+    extra_body["structured_outputs"] = {
+        "json": to_strict_json_schema(response_format),
+        "disable_any_whitespace": True,
+    }
+    kwargs["extra_body"] = extra_body
+    return response_format
 
 
 def _content_to_text(content: Any) -> str:
@@ -558,6 +594,7 @@ async def openai_complete_if_cache(
     # Determine the correct model identifier to use
     # For Azure OpenAI, we must use the deployment name instead of the model name
     api_model = azure_deployment if use_azure and azure_deployment else model
+    vllm_structured_model = _pop_vllm_structured_output_model(kwargs)
 
     try:
         # Prepare retry loop
@@ -836,6 +873,17 @@ async def openai_complete_if_cache(
                 raise InvalidResponseError("Invalid response from OpenAI API")
 
             message = response.choices[0].message
+
+            if (
+                vllm_structured_model is not None
+                and getattr(response.choices[0], "finish_reason", None) == "length"
+            ):
+                # Text keeps "parse"/"finish_reason" so extraction falls back
+                # to delimiter prompts, as with openai.LengthFinishReasonError.
+                raise StructuredOutputLengthError(
+                    f"Could not parse {vllm_structured_model.__name__}: "
+                    "structured output cut off (finish_reason=length)"
+                )
 
             # Handle parsed responses (structured output via response_format)
             # When using beta.chat.completions.parse(), the response is in message.parsed

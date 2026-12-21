@@ -33,7 +33,6 @@ class LegalExtractedRelation(BaseModel):
     keywords: str = Field(max_length=LEGAL_EXTRACTION_MAX_KEYWORDS_CHARS)
     description: str = Field(max_length=LEGAL_EXTRACTION_MAX_DESCRIPTION_CHARS)
     directed: bool = True
-    source_ids: list[str] = Field(default_factory=list)
 
 
 class LegalExtractionResult(BaseModel):

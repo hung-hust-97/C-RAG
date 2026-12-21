@@ -47,6 +47,12 @@ Keep each description under {LEGAL_EXTRACTION_MAX_DESCRIPTION_CHARS} characters.
 All legal relationships must be directed when they express regulation, obligation, right, condition, modification, replacement, or penalty.
 Write entity names, descriptions, and relationship descriptions in {language}; keep standardized relationship keywords in English.
 Do not create entities or relationships that are not grounded in the input text.
+
+---Entity naming rules---
+Entity names must be reusable legal concepts or named items: agencies, positions, subjects, documents (with their number), procedures, objects, rights, obligations, penalties.
+Never create an entity for document structure (Điều, Khoản, Điểm, Chương, Mục, Phụ lục) or name an entity after its clause number; mention the clause reference in the description instead.
+Create one entity per subject: never combine several subjects in one entity name (e.g. "tổ chức, hộ gia đình, cá nhân" must be three entities).
+Use the shortest canonical name as written in the text, without clause references, dates or parenthetical notes.
 """
     user_prompt = f"""Extract legal entities and directed legal relationships from the input text.
 

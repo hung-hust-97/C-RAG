@@ -65,6 +65,8 @@ def _rows(n=2):
 @pytest.fixture
 def s3_env(monkeypatch):
     monkeypatch.delenv("PIPELINE_DOC_TYPE", raising=False)
+    # .env may raise the threshold above the 150 test rows; pin the default.
+    monkeypatch.setenv("MILVUS_BULK_INSERT_THRESHOLD", "100")
     monkeypatch.setenv("S3_ENDPOINT_URL", "http://minio.local:9000")
     monkeypatch.setenv("S3_ACCESS_KEY", "test-key")
     monkeypatch.setenv("S3_SECRET_KEY", "test-secret")

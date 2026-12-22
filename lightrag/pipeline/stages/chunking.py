@@ -441,7 +441,7 @@ async def run_chunking_stage(event: PipelineStageEvent, context: Any) -> StageRe
         if db is None:
             try:
                 from lightrag.kg.postgres_impl import ClientManager
-                db = await ClientManager.get_client()
+                db = await ClientManager.get_client_for_workspace(event.workspace_id)
             except Exception:
                 db = None
 

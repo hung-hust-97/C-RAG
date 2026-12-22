@@ -281,7 +281,7 @@ async def update_legal_document_metadata(
 ) -> None:
     """Update extracted HTML metadata for tbl_legal_document."""
     ws_uuid = to_uuid(workspace_id)
-    db = await ClientManager.get_client()
+    db = await ClientManager.get_client_for_workspace(workspace_id)
     async with db.pool.acquire() as conn:
         await conn.execute(
             """
@@ -308,7 +308,7 @@ async def update_document_metadata(
     doc_uuid = to_uuid(document_id)
     ws_uuid = to_uuid(workspace_id)
 
-    db = await ClientManager.get_client()
+    db = await ClientManager.get_client_for_workspace(workspace_id)
     async with db.pool.acquire() as conn:
         await conn.execute(
             """
@@ -334,7 +334,7 @@ async def check_duplicate_by_content_hash(
 ) -> str | None:
     """Kiểm tra hash duplicate."""
     ws_uuid = to_uuid(workspace_id)
-    db = await ClientManager.get_client()
+    db = await ClientManager.get_client_for_workspace(workspace_id)
     async with db.pool.acquire() as conn:
         row = await conn.fetchrow(
             """
@@ -355,7 +355,7 @@ async def mark_document_as_duplicated(document_id: str, workspace_id: str) -> No
     """Đánh dấu file DUPLICATED."""
     doc_uuid = to_uuid(document_id)
     ws_uuid = to_uuid(workspace_id)
-    db = await ClientManager.get_client()
+    db = await ClientManager.get_client_for_workspace(workspace_id)
     async with db.pool.acquire() as conn:
         await conn.execute(
             """

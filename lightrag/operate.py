@@ -2768,7 +2768,7 @@ async def dual_write_kg_to_postgres(
     import asyncpg
 
     if db is None:
-        db = await ClientManager.get_client()
+        db = await ClientManager.get_client_for_workspace(workspace_id or "default")
     if db is None:
         return {"entities": 0, "relations": 0, "chunk_entities": 0, "chunk_relations": 0}
 

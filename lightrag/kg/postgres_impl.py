@@ -657,6 +657,10 @@ class PostgreSQLDB:
             raise
 
 
+class UnknownWorkspaceError(LookupError):
+    """The workspace exists in none of the configured databases."""
+
+
 class ClientManager:
     # Change to global singleton instead of per-event-loop
     _shared_instance: dict[str, Any] = {
@@ -664,6 +668,9 @@ class ClientManager:
         "ref_count": 0,
         "lock": asyncio.Lock(),
     }
+    # Pools of POSTGRES_SECONDARY_DATABASES, and the database each workspace was found in
+    _secondary_dbs: dict[str, "PostgreSQLDB"] = {}
+    _workspace_databases: dict[uuid.UUID, str | None] = {}
 
     @classmethod
     def _get_ctx(cls) -> int:
@@ -819,6 +826,56 @@ class ClientManager:
             ),
         }
 
+    @staticmethod
+    def secondary_databases() -> list[str]:
+        """Extra databases on the same server whose workspaces this C-RAG also serves."""
+        raw = os.environ.get("POSTGRES_SECONDARY_DATABASES", "")
+        return [name.strip() for name in raw.split(",") if name.strip()]
+
+    @classmethod
+    async def _get_secondary(cls, database: str) -> PostgreSQLDB:
+        async with cls._get_shared_lock():
+            db = cls._secondary_dbs.get(database)
+            if db is None:
+                db = PostgreSQLDB({**cls.get_config(), "database": database})
+                await db.initdb()
+                cls._secondary_dbs[database] = db
+            return db
+
+    @classmethod
+    async def get_client_for_workspace(cls, workspace_id: str) -> PostgreSQLDB:
+        """Return the pool of the database that owns the workspace.
+
+        POSTGRES_DATABASE wins when several databases hold the workspace, which is the case for the
+        legal workspaces: they are written there and synced to the other databases. Pipeline
+        coordination tables always stay in POSTGRES_DATABASE, so they keep using get_client().
+        """
+        home = await cls.get_client()
+        secondaries = cls.secondary_databases()
+        # "default" is C-RAG's own fallback workspace, not one created by KMS
+        if not secondaries or workspace_id == "default":
+            return home
+
+        workspace_uuid = to_uuid(workspace_id)
+        if workspace_uuid not in cls._workspace_databases:
+            sql = "SELECT 1 AS found FROM tbl_workspace WHERE id = $1"
+            for database in (None, *secondaries):
+                db = home if database is None else await cls._get_secondary(database)
+                if await db.query(sql, [workspace_uuid]):
+                    cls._workspace_databases[workspace_uuid] = database
+                    break
+            else:
+                await cls.release_client(home)
+                raise UnknownWorkspaceError(
+                    f"Workspace {workspace_id} not found in the configured databases"
+                )
+
+        database = cls._workspace_databases[workspace_uuid]
+        if database is None:
+            return home
+        await cls.release_client(home)
+        return await cls._get_secondary(database)
+
     @classmethod
     async def get_client(cls) -> PostgreSQLDB:
         # Use global shared instance instead of per-event-loop
@@ -869,6 +926,9 @@ class ClientManager:
                     # Only close when explicitly requested or during shutdown
                     if cls._shared_instance["ref_count"] <= 0:
                         logger.info("All references to shared PostgreSQL pool released")
+                elif any(db is secondary for secondary in cls._secondary_dbs.values()):
+                    # Shared by every storage of that database; closed by force_close_shared_pool
+                    pass
                 else:
                     # This shouldn't happen with shared pool, but handle gracefully
                     if db.pool:
@@ -879,6 +939,11 @@ class ClientManager:
     async def force_close_shared_pool(cls):
         """Force close the shared pool during shutdown."""
         async with cls._get_shared_lock():
+            for secondary in cls._secondary_dbs.values():
+                if secondary.pool:
+                    await secondary.pool.close()
+            cls._secondary_dbs.clear()
+            cls._workspace_databases.clear()
             if cls._shared_instance["db"] is not None:
                 if cls._shared_instance["db"].pool:
                     await cls._shared_instance["db"].pool.close()
@@ -960,7 +1025,9 @@ class PGKVStorage(BaseKVStorage):
     async def initialize(self):
         async with get_data_init_lock():
             if self.db is None:
-                self.db = await ClientManager.get_client()
+                self.db = await ClientManager.get_client_for_workspace(
+                    self.workspace or "default"
+                )
 
             explicit_storage_workspace = self.global_config.get(
                 "_storage_workspace_explicit", False
@@ -1699,7 +1766,9 @@ class PGDocStatusStorage(DocStatusStorage):
     async def initialize(self):
         async with get_data_init_lock():
             if self.db is None:
-                self.db = await ClientManager.get_client()
+                self.db = await ClientManager.get_client_for_workspace(
+                    self.workspace or "default"
+                )
 
             explicit_storage_workspace = self.global_config.get(
                 "_storage_workspace_explicit", False

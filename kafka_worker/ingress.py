@@ -21,7 +21,7 @@ from kafka_worker.models import KmsEvent
 from lightrag.pipeline.models import PipelineStageEvent, StageName
 from lightrag.pipeline.partitioning import create_partition_allocator_from_env
 from lightrag.pipeline.coordinator import create_coordinator_from_env
-from lightrag.kg.postgres_impl import ClientManager
+from lightrag.kg.postgres_impl import ClientManager, UnknownWorkspaceError
 from lightrag.kg.postgres_impl import to_uuid
 from kafka_worker.partitioned_publish import publish_pipeline_event
 
@@ -56,7 +56,7 @@ def _is_terminal_status_value(status) -> bool:
 async def is_terminal_status(doc_id: str, workspace_id: str, is_legal: bool) -> bool:
     try:
         ws_uuid = to_uuid(workspace_id)
-        db = await ClientManager.get_client()
+        db = await ClientManager.get_client_for_workspace(workspace_id)
         async with db.pool.acquire() as conn:
             if is_legal:
                 clean_id = (
@@ -89,6 +89,8 @@ async def is_terminal_status(doc_id: str, workspace_id: str, is_legal: bool) -> 
                     row["status"],
                 )
                 return True
+    except UnknownWorkspaceError:
+        raise
     except Exception as e:
         logger.error(f"Failed to check terminal status for doc {doc_id}: {e}")
     return False
@@ -204,7 +206,11 @@ class IngressAdapter:
             return
             
         is_legal = (doc_type == "legal")
-        terminal = await is_terminal_status(doc_id, kms_event.workspace_id, is_legal)
+        try:
+            terminal = await is_terminal_status(doc_id, kms_event.workspace_id, is_legal)
+        except UnknownWorkspaceError as e:
+            logger.warning(f"Skipping event for {doc_id}: {e}")
+            return
         force_rechunk = bool(kms_event.force_rechunk) and is_legal and stage_name == StageName.CHUNKING
         if terminal and not force_rechunk:
             logger.info(f"Skipping event for {doc_id} as it is already terminal")

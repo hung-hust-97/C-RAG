@@ -670,6 +670,8 @@ class ClientManager:
     }
     # Pools of POSTGRES_SECONDARY_DATABASES, and the database each workspace was found in
     _secondary_dbs: dict[str, "PostgreSQLDB"] = {}
+    # Not the shared lock: connecting retries for minutes and must not block POSTGRES_DATABASE
+    _secondary_lock = asyncio.Lock()
     _workspace_databases: dict[uuid.UUID, str | None] = {}
 
     @classmethod
@@ -834,7 +836,7 @@ class ClientManager:
 
     @classmethod
     async def _get_secondary(cls, database: str) -> PostgreSQLDB:
-        async with cls._get_shared_lock():
+        async with cls._secondary_lock:
             db = cls._secondary_dbs.get(database)
             if db is None:
                 db = PostgreSQLDB({**cls.get_config(), "database": database})

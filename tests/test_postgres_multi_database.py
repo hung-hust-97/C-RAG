@@ -39,6 +39,7 @@ def databases(monkeypatch):
         lambda: {"host": "h", "port": 1, "user": "u", "database": "product", "max_connections": 1}))
     monkeypatch.setattr(ClientManager, "_shared_instance", {"db": None, "ref_count": 0, "lock": asyncio.Lock()})
     monkeypatch.setattr(ClientManager, "_secondary_dbs", {})
+    monkeypatch.setattr(ClientManager, "_secondary_lock", asyncio.Lock())
     monkeypatch.setattr(ClientManager, "_workspace_databases", {})
     monkeypatch.setenv("POSTGRES_SECONDARY_DATABASES", "dev")
 
@@ -103,3 +104,22 @@ def test_ingress_skips_event_of_unknown_workspace(monkeypatch):
         "documentName": "a.pdf", "status": "EXTRACTING"})
     asyncio.run(ingress.IngressAdapter().process_message(ingress.KMS_EXTRACTING_TOPIC, event))
     publish.assert_not_awaited()
+
+
+def test_unreachable_secondary_does_not_block_home(monkeypatch):
+    async def run():
+        connecting = asyncio.Event()
+
+        async def never_connects(self):
+            if self.database == "dev":
+                connecting.set()
+                await asyncio.Event().wait()
+
+        monkeypatch.setattr(FakeDB, "initdb", never_connects)
+        stuck = asyncio.create_task(ClientManager.get_client_for_workspace(DEV_WS))
+        await connecting.wait()
+        home = await asyncio.wait_for(ClientManager.get_client_for_workspace(PROD_WS), 1)
+        assert home.database == "product"
+        stuck.cancel()
+
+    asyncio.run(run())

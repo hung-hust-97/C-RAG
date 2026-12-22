@@ -15,12 +15,19 @@ _HTML_UNWRAP_TAGS = ("span", "font")
 _HTML_KEEP_ATTRS = frozenset({"id", "name", "colspan", "rowspan"})
 _HTML_TAG_RE = re.compile(r"<(?:p|table|div|br|html|body|tr|td)\b", re.IGNORECASE)
 _WHITESPACE_RE = re.compile(r"\s+")
+# Word exports can open with a <style> block longer than the sniff window.
+_HTML_SNIFF_SKIP_RE = re.compile(
+    r"<!--.*?-->|<(style|script)\b[^>]*>.*?</\1\s*>", re.IGNORECASE | re.DOTALL
+)
 _MAX_CHUNK_DAN_CHIEU_CHARS = 4000
 
 
 def looks_like_html(content: str | None) -> bool:
     """Return True when legal content is HTML rather than markdown/plain text."""
-    return bool(content) and _HTML_TAG_RE.search(content[:20000]) is not None
+    if not content:
+        return False
+    head = _HTML_SNIFF_SKIP_RE.sub(" ", content)[:20000]
+    return _HTML_TAG_RE.search(head) is not None
 
 
 def strip_presentational_markup(soup: BeautifulSoup) -> BeautifulSoup:

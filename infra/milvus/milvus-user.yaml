@@ -19,6 +19,10 @@ dataCoord:
     sealProportion: 0.25
     maxIdleTime: 300
     maxLife: 1800
+  # fewer concurrent compactions per datanode: they read whole segments from MinIO over a 1 Gbps link
+  slot:
+    mixCompactionUsage: 32
+    l0DeleteCompactionUsage: 32
 
 dataNode:
   slot:
@@ -26,7 +30,7 @@ dataNode:
 
 indexNode:
   scheduler:
-    buildParallel: 12
+    buildParallel: 4
 
 queryCoord:
   enableActiveStandby: true

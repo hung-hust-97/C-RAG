@@ -252,6 +252,34 @@ def chunking_by_token_size(
     return results
 
 
+def _common_heading_path(
+    blocks: list[tuple[str, tuple[str, ...], bool]], document_title: str | None
+) -> list[str]:
+    """Return the deepest heading path shared by all the text in a chunk.
+
+    Each block is ``(text, heading path, is heading only)``. A heading without its own
+    text says nothing about what the chunk contains, so it is skipped, and so is text
+    before the first heading. Text right under the generated document title is skipped
+    only when the rest of the chunk belongs to another top-level heading.
+    """
+    paths = [path for _, path, heading_only in blocks if not heading_only]
+    if not paths:
+        return list(blocks[-1][1])
+
+    def common(items: list[tuple[str, ...]]) -> list[str]:
+        shared: list[str] = []
+        for level in zip(*items):
+            if len(set(level)) > 1:
+                break
+            shared.append(level[0])
+        return shared
+
+    sections = [path for path in paths if path]
+    return common(sections) or common(
+        [path for path in sections if path != (document_title,)]
+    )
+
+
 def general_semantic_chunking_markdown(
     tokenizer: Tokenizer,
     content: str,
@@ -265,7 +293,7 @@ def general_semantic_chunking_markdown(
 
     This function splits general documents by markdown headers (H1-H6) while maintaining
     a breadcrumb stack that tracks the header hierarchy. Each chunk includes a breadcrumb
-    prefix showing its position in the document structure.
+    prefix with the deepest header path that covers all the text in the chunk.
 
     Args:
         tokenizer: Tokenizer for counting tokens
@@ -317,6 +345,10 @@ def general_semantic_chunking_markdown(
     # Breadcrumb tracking: stack of (level, text) tuples
     breadcrumb = []  # [(level, text), ...]
 
+    # The extraction stage prepends front matter and a "# title" heading
+    title_match = re.match(r"\s*---\ntitle: \"(.*)\"\n", content)
+    document_title = title_match.group(1).strip() if title_match else None
+
     def save_chunk(blocks_to_save):
         nonlocal chunk_index
         if not blocks_to_save:
@@ -325,11 +357,14 @@ def general_semantic_chunking_markdown(
         # Build breadcrumb prefix
         breadcrumb_path = ""
         breadcrumb_prefix = ""
-        if breadcrumb:
-            breadcrumb_path = " > ".join([h[1] for h in breadcrumb])
+        chunk_breadcrumb = _common_heading_path(blocks_to_save, document_title)
+        if chunk_breadcrumb:
+            breadcrumb_path = " > ".join(chunk_breadcrumb)
             breadcrumb_prefix = f"[{breadcrumb_path}]\n\n"
 
-        chunk_content = breadcrumb_prefix + "\n\n".join(blocks_to_save)
+        chunk_content = breadcrumb_prefix + "\n\n".join(
+            text for text, _, _ in blocks_to_save
+        )
         results.append(
             {
                 "tokens": len(tokenizer.encode(chunk_content)),
@@ -337,7 +372,7 @@ def general_semantic_chunking_markdown(
                 "chunk_order_index": chunk_index,
                 "parent_section": breadcrumb_path or None,
                 "context": {
-                    "breadcrumb": [h[1] for h in breadcrumb],
+                    "breadcrumb": chunk_breadcrumb,
                 },
             }
         )
@@ -358,6 +393,8 @@ def general_semantic_chunking_markdown(
             breadcrumb.append((level, text))
 
         block_tokens = len(tokenizer.encode(block))
+        block_path = tuple(h[1] for h in breadcrumb)
+        heading_only = bool(header_match) and "\n" not in block
 
         # If adding this block exceeds limit AND we already have blocks
         if (
@@ -376,7 +413,7 @@ def general_semantic_chunking_markdown(
                     save_chunk(current_chunk_blocks)
                     current_chunk_blocks = []
                     current_chunk_tokens = 0
-                save_chunk([block])
+                save_chunk([(block, block_path, heading_only)])
                 continue
             else:
                 # Fallback to token-based splitting
@@ -392,10 +429,10 @@ def general_semantic_chunking_markdown(
                     chunk_content = tokenizer.decode(
                         block_encoded[start : start + chunk_token_size]
                     )
-                    save_chunk([chunk_content])
+                    save_chunk([(chunk_content, block_path, heading_only)])
                 continue
 
-        current_chunk_blocks.append(block)
+        current_chunk_blocks.append((block, block_path, heading_only))
         current_chunk_tokens += block_tokens
 
     if current_chunk_blocks:

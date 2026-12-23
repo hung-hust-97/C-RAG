@@ -315,3 +315,80 @@ def test_rechunk_event_uses_fresh_run_and_forces_processed_documents_through():
 
     fallback = module.build_rechunk_event("7", "ws-7", None, "t")
     assert fallback.workspace_id == "ws-7" and fallback.metadata["doc_type"] == "legal"
+
+
+def _general_sections(markdown: str, chunk_token_size: int = 500) -> list[str | None]:
+    chunks = general_semantic_chunking_markdown(
+        WordTokenizer(),
+        markdown,
+        chunk_token_size=chunk_token_size,
+        chunk_overlap_token_size=0,
+    )
+    for chunk in chunks:
+        section = chunk["parent_section"]
+        assert chunk["content"].startswith(f"[{section}]") == (section is not None)
+        assert " > ".join(chunk["context"]["breadcrumb"]) == (section or "")
+    return [chunk["parent_section"] for chunk in chunks]
+
+
+def test_general_chunk_spanning_sections_is_labelled_with_their_common_parent():
+    markdown = """---
+title: "01-Quy-che"
+created_at: "2026-12-22T08:37:37+00:00"
+---
+
+# 01-Quy-che
+
+CÔNG TY MẪU
+
+# QUY CHẾ CÔNG TÁC PHÍ
+
+## Điều 1. Phạm vi
+
+Nội dung một.
+
+## Điều 2. Phụ cấp
+
+Nội dung hai.
+"""
+    assert _general_sections(markdown) == ["QUY CHẾ CÔNG TÁC PHÍ"]
+
+
+def test_general_chunk_keeps_the_document_title_when_it_is_the_common_parent():
+    markdown = """---
+title: "Báo cáo"
+created_at: "2026-12-22T08:37:37+00:00"
+---
+
+# Báo cáo
+
+Mở đầu.
+
+## Phần I
+
+Nội dung.
+"""
+    assert _general_sections(markdown) == ["Báo cáo"]
+
+
+def test_general_chunk_is_not_labelled_with_the_heading_that_starts_the_next_chunk():
+    markdown = """# Quy chế
+
+## Điều 1. Phạm vi
+
+a b c d e f
+
+## Điều 2. Phụ cấp
+
+g h i j k l
+"""
+    assert _general_sections(markdown, chunk_token_size=14) == [
+        "Quy chế > Điều 1. Phạm vi",
+        "Quy chế > Điều 2. Phụ cấp",
+    ]
+
+
+def test_general_chunk_without_common_heading_has_no_label():
+    assert _general_sections("# A\n\nmột\n\n# B\n\nhai\n") == [None]
+    assert _general_sections("chỉ có văn bản\n") == [None]
+

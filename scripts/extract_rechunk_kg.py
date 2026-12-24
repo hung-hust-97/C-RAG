@@ -34,6 +34,9 @@ load_dotenv(REPO_ROOT / ".env")
 
 import asyncpg  # noqa: E402
 
+from lightrag.legal_document.document_names import (  # noqa: E402
+    canonicalize_legal_document_names,
+)
 from lightrag.legal_document.extraction_mode import (  # noqa: E402
     ExtractionMode,
     classify_chunk_extraction_mode,
@@ -358,6 +361,7 @@ async def _run_incremental_workspace(
                 llm_concurrency=llm_concurrency,
                 rule_concurrency=rule_concurrency,
             )
+            batch_results = canonicalize_legal_document_names(batch_results)
             if _env_bool("LEGAL_KG_DROP_GENERIC_STRUCTURE", True):
                 batch_results, _, _ = drop_generic_legal_structure_items(batch_results)
 

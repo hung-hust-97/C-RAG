@@ -6,20 +6,12 @@ from collections import defaultdict
 from datetime import date
 from typing import Any
 
+from lightrag.legal_document.document_names import (
+    LEGAL_DOC_TYPES,
+    canonical_legal_document_name,
+)
 from lightrag.legal_document.extraction_mode import legal_extraction_metadata
 from lightrag.utils import logger
-
-LEGAL_DOC_TYPES = (
-    "Bộ luật",
-    "Luật",
-    "Pháp lệnh",
-    "Nghị định",
-    "Thông tư liên tịch",
-    "Thông tư",
-    "Quyết định",
-    "Nghị quyết",
-    "Chỉ thị",
-)
 
 DOC_REF_RE = re.compile(
     r"\b(?P<doctype>"
@@ -392,7 +384,7 @@ def extract_legal_rule_entities(
     for match in DOC_REF_RE.finditer(text):
         doc_type = _normalize_space(match.group("doctype"))
         code = _normalize_space(match.group("code").upper())
-        doc_name = f"{doc_type} {code}"
+        doc_name = canonical_legal_document_name(f"{doc_type} {code}")
         document_names.append(doc_name)
 
         _add_entity(
@@ -406,26 +398,9 @@ def extract_legal_rule_entities(
         _add_entity(
             entities,
             seen_entities,
-            name=code,
-            entity_type="DOCUMENT_CODE",
-            description=f"Số hiệu văn bản của {doc_name}.",
-            metadata={**metadata, "document_number": code},
-        )
-        _add_entity(
-            entities,
-            seen_entities,
             name=f"Viện dẫn {doc_name}",
             entity_type="REFERENCE",
             description=f"Thông tin viện dẫn tới {doc_name}.",
-            metadata=metadata,
-        )
-        _add_relation(
-            relations,
-            seen_relations,
-            source=doc_name,
-            target=code,
-            relation_type="HAS_CODE",
-            description=f"{doc_name} có số hiệu {code}.",
             metadata=metadata,
         )
         _add_relation(

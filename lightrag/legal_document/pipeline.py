@@ -7,6 +7,7 @@ from collections import Counter
 from typing import Any, Awaitable, Callable
 
 from lightrag.constants import DEFAULT_LEGAL_ENTITY_TYPES, GRAPH_FIELD_SEP
+from lightrag.legal_document.document_names import canonicalize_legal_document_names
 from lightrag.legal_document.extraction_mode import ExtractionMode
 from lightrag.legal_document.extraction_mode import classify_chunk_extraction_mode
 from lightrag.legal_document.extraction import extract_legal_cross_chunk_relations
@@ -305,6 +306,7 @@ async def extract_legal_entities(
         llm_seconds,
         error_count,
     )
+    all_results = canonicalize_legal_document_names(all_results)
     if _env_bool("LEGAL_KG_DROP_GENERIC_STRUCTURE", True):
         all_results, dropped_e, dropped_r = drop_generic_legal_structure_items(
             all_results

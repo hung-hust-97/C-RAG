@@ -67,6 +67,9 @@ from lightrag.pipeline.coordinator import create_coordinator_from_env  # noqa: E
 from lightrag.pipeline.models import ArtifactRef, PipelineStageEvent, StageName  # noqa: E402
 from lightrag.pipeline.partitioning import create_partition_allocator_from_env  # noqa: E402
 from lightrag.constants import GRAPH_FIELD_SEP  # noqa: E402
+from lightrag.legal_document.document_names import (  # noqa: E402
+    canonicalize_legal_document_names,
+)
 from lightrag.legal_document.extraction_mode import (  # noqa: E402
     ExtractionMode,
     classify_chunk_extraction_mode,
@@ -1725,6 +1728,7 @@ async def run_bulk_build(
             batch_results = extracted["results"]
             generic_dropped_entities = 0
             generic_dropped_relations = 0
+            batch_results = canonicalize_legal_document_names(batch_results)
             if _env_bool("LEGAL_KG_DROP_GENERIC_STRUCTURE", True):
                 (
                     batch_results,

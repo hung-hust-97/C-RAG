@@ -379,3 +379,27 @@ async def test_opposite_relations_of_one_pair_do_not_overwrite_each_other():
         "Bộ chịu sự điều chỉnh",
     }
     assert set(edge["keywords"].split(",")) == {"ban hành", "điều chỉnh"}
+
+
+async def test_full_chunk_list_does_not_block_what_the_graph_lacks():
+    graph = _FakeGraph()
+    key = operate.make_relation_chunk_key(DECREE, MINISTRY, directed=True)
+
+    await _merge(
+        [
+            (
+                {MINISTRY: [_node(MINISTRY, "c0", "Cơ quan ban hành")]},
+                {(DECREE, MINISTRY): [_edge("c0", "Do Bộ ban hành", True)]},
+            )
+        ],
+        graph,
+        limit=2,
+        method="KEEP",
+        entity_chunks=_FakeChunkStorage({MINISTRY: ["s0", "s1"]}),
+        relation_chunks=_FakeChunkStorage({key: ["s0", "s1"]}),
+    )
+
+    (edge,) = graph.edges.values()
+    assert _sources(graph.nodes[MINISTRY]) == _sources(edge) == ["s0", "s1"]
+    assert graph.nodes[MINISTRY]["description"] == "Cơ quan ban hành"
+    assert edge["description"] == "Do Bộ ban hành"

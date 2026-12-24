@@ -1832,8 +1832,9 @@ async def _merge_nodes_then_upsert(
         identifier=f"`{entity_name}`",
     )
 
-    # 4. Only keep nodes not filter by apply_source_ids_limit if limit_method is KEEP
-    if limit_method == SOURCE_IDS_LIMIT_METHOD_KEEP:
+    # 4. Only keep nodes not filter by apply_source_ids_limit if limit_method is KEEP.
+    # An entity the graph does not have yet is still created when its chunk list is full.
+    if limit_method == SOURCE_IDS_LIMIT_METHOD_KEEP and already_node:
         allowed_source_ids = {
             source_id_key(s) for s in (*source_ids, *existing_full_source_ids)
         }
@@ -2163,8 +2164,9 @@ async def _merge_edges_then_upsert(
         global_config.get("source_ids_limit_method") or SOURCE_IDS_LIMIT_METHOD_KEEP
     )
 
-    # 4. Only keep edges with source_id in the final source_ids list if in KEEP mode
-    if limit_method == SOURCE_IDS_LIMIT_METHOD_KEEP:
+    # 4. Only keep edges with source_id in the final source_ids list if in KEEP mode.
+    # A relation the graph does not have yet is still created when its chunk list is full.
+    if limit_method == SOURCE_IDS_LIMIT_METHOD_KEEP and already_edge:
         allowed_source_ids = {
             source_id_key(s) for s in (*source_ids, *existing_full_source_ids)
         }

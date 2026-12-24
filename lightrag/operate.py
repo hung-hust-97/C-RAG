@@ -1880,7 +1880,7 @@ async def _merge_nodes_then_upsert(
     # 7. Deduplicate nodes by description, keeping first occurrence in the same document
     unique_nodes = {}
     for dp in nodes_data:
-        desc = dp.get("description")
+        desc = (dp.get("description") or "").strip()
         if not desc:
             continue
         if desc not in unique_nodes:
@@ -2233,7 +2233,7 @@ async def _merge_edges_then_upsert(
     # 7. Deduplicate by description, keeping first occurrence in the same document
     unique_edges = {}
     for dp in edges_data:
-        description_value = dp.get("description")
+        description_value = (dp.get("description") or "").strip()
         if not description_value:
             continue
         if description_value not in unique_edges:
@@ -3011,29 +3011,6 @@ async def merge_nodes_and_edges(
                     else:
                         edge_key = tuple(sorted([item["src_id"], item["tgt_id"]]))
                     all_edges[edge_key].append(item)
-
-    def _pre_merge_descriptions_in_memory(nodes_data: list[dict]) -> list[dict]:
-        """Deduplicate identical descriptions within the batch on RAM."""
-        seen_descriptions = set()
-        unique_nodes = []
-        for node in nodes_data:
-            desc = node.get("description", "")
-            desc = desc.strip() if desc else ""
-            if desc and desc not in seen_descriptions:
-                seen_descriptions.add(desc)
-                unique_nodes.append(node)
-            elif not desc:
-                unique_nodes.append(node)
-        return unique_nodes
-
-    for entity_name in all_nodes:
-        all_nodes[entity_name] = _pre_merge_descriptions_in_memory(
-            all_nodes[entity_name]
-        )
-
-    for edge_key in all_edges:
-        all_edges[edge_key] = _pre_merge_descriptions_in_memory(all_edges[edge_key])
-    # ============================================
 
     total_entities_count = len(all_nodes)
     total_relations_count = len(all_edges)

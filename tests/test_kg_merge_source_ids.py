@@ -32,7 +32,8 @@ class _FakeGraph:
         self.nodes.update(nodes)
 
     async def get_edges_batch(self, pairs):
-        return {}
+        keys = [(pair["src"], pair["tgt"]) for pair in pairs]
+        return {key: self.edges[key] for key in keys if key in self.edges}
 
     async def upsert_edges(self, edges):
         for src, tgt, data in edges:
@@ -204,3 +205,43 @@ async def test_source_limit_still_applies():
     )
 
     assert _sources(graph.nodes[MINISTRY]) == ["c7", "c8", "c9"]
+
+
+async def test_merging_the_same_chunks_again_does_not_repeat_descriptions():
+    graph = _FakeGraph()
+    results = [
+        (
+            {MINISTRY: [_node(MINISTRY, c, d)]},
+            {(DECREE, MINISTRY): [_edge(c, d, True)]},
+        )
+        for c, d in (("c0", "mô tả A"), ("c1", "mô tả B"))
+    ]
+
+    await _merge(results, graph)
+    await _merge(results, graph)
+
+    (edge,) = graph.edges.values()
+    for record in (graph.nodes[MINISTRY], edge):
+        assert _sources(record) == ["c0", "c1"]
+        assert record["description"].split(GRAPH_FIELD_SEP) == ["mô tả A", "mô tả B"]
+
+
+async def test_descriptions_already_repeated_in_the_graph_are_collapsed():
+    graph = _FakeGraph(
+        {
+            MINISTRY: {
+                "entity_id": MINISTRY,
+                "entity_type": "ORG",
+                "description": GRAPH_FIELD_SEP.join(["mô tả A", "mô tả A"]),
+                "source_id": "old0",
+                "file_path": "old.html",
+            }
+        }
+    )
+
+    await _merge([({MINISTRY: [_node(MINISTRY, "c0", "mô tả B")]}, {})], graph)
+
+    assert graph.nodes[MINISTRY]["description"].split(GRAPH_FIELD_SEP) == [
+        "mô tả A",
+        "mô tả B",
+    ]

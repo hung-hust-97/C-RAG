@@ -1893,8 +1893,10 @@ async def _merge_nodes_then_upsert(
     )
     sorted_descriptions = [dp["description"] for dp in sorted_nodes]
 
-    # Combine already_description with sorted new sorted descriptions
-    description_list = already_description + sorted_descriptions
+    # Combine already_description with sorted new sorted descriptions, each text once: a chunk that is
+    # merged again brings the same descriptions back.
+    already_description = list(dict.fromkeys(already_description))
+    description_list = list(dict.fromkeys(already_description + sorted_descriptions))
     if not description_list:
         fallback_description = f"Entity {entity_name}"
         logger.warning(
@@ -2246,8 +2248,10 @@ async def _merge_edges_then_upsert(
     )
     sorted_descriptions = [dp["description"] for dp in sorted_edges]
 
-    # Combine already_description with sorted new descriptions
-    description_list = already_description + sorted_descriptions
+    # Combine already_description with sorted new descriptions, each text once: a chunk that is
+    # merged again brings the same descriptions back.
+    already_description = list(dict.fromkeys(already_description))
+    description_list = list(dict.fromkeys(already_description + sorted_descriptions))
     if not description_list:
         logger.error(f"Relation {src_id}~{tgt_id} has no description")
         raise ValueError(f"Relation {src_id}~{tgt_id} has no description")

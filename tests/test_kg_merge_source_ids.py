@@ -33,11 +33,31 @@ class _FakeGraph:
 
     async def get_edges_batch(self, pairs):
         keys = [(pair["src"], pair["tgt"]) for pair in pairs]
-        return {key: self.edges[key] for key in keys if key in self.edges}
+        return {
+            key: self.edges.get(key) or self.edges[key[::-1]]
+            for key in keys
+            if key in self.edges or key[::-1] in self.edges
+        }
 
     async def upsert_edges(self, edges):
+        # Like Neo4j: one edge per pair, whatever its direction
         for src, tgt, data in edges:
-            self.edges[(src, tgt)] = data
+            key = (tgt, src) if (tgt, src) in self.edges else (src, tgt)
+            self.edges[key] = {**self.edges.get(key, {}), **data}
+
+
+class _FakeChunkStorage:
+    def __init__(self, chunk_ids=None):
+        self.data = {k: {"chunk_ids": v} for k, v in (chunk_ids or {}).items()}
+
+    async def get_by_id(self, key):
+        return self.data.get(key)
+
+    async def get_by_ids(self, keys):
+        return [self.data.get(key) for key in keys]
+
+    async def upsert(self, data):
+        self.data.update(data)
 
 
 class _CharTokenizer:
@@ -77,9 +97,11 @@ def _edge(chunk_id, description, directed):
     }
 
 
-async def _merge(chunk_results, graph, limit=50):
+async def _merge(
+    chunk_results, graph, limit=50, method="FIFO", entity_chunks=None, relation_chunks=None
+):
     config = {
-        "source_ids_limit_method": "FIFO",
+        "source_ids_limit_method": method,
         "max_source_ids_per_entity": limit,
         "max_source_ids_per_relation": limit,
         "tokenizer": _CharTokenizer(),
@@ -97,6 +119,8 @@ async def _merge(chunk_results, graph, limit=50):
         doc_id="doc",
         pipeline_status={"latest_message": "", "history_messages": []},
         pipeline_status_lock=asyncio.Lock(),
+        entity_chunks_storage=entity_chunks,
+        relation_chunks_storage=relation_chunks,
     )
 
 
@@ -245,3 +269,113 @@ async def test_descriptions_already_repeated_in_the_graph_are_collapsed():
         "mô tả A",
         "mô tả B",
     ]
+
+
+def _stored_node(*sources):
+    return {
+        "entity_id": MINISTRY,
+        "entity_type": "ORG",
+        "description": "Cơ quan ban hành",
+        "source_id": GRAPH_FIELD_SEP.join(sources),
+        "file_path": "old.html",
+    }
+
+
+@pytest.mark.parametrize("method", ["KEEP", "FIFO"])
+@pytest.mark.parametrize(
+    ("stored", "expected"),
+    [
+        ([], ["g0", "g1", "c0"]),
+        (["g0"], ["g0", "g1", "c0"]),
+        (["s0"], ["s0", "g0", "g1", "c0"]),
+    ],
+)
+async def test_entity_keeps_sources_only_one_store_knows(method, stored, expected):
+    graph = _FakeGraph({MINISTRY: _stored_node("g0", "g1")})
+    chunks = _FakeChunkStorage({MINISTRY: stored} if stored else None)
+
+    await _merge(
+        [({MINISTRY: [_node(MINISTRY, "c0", "Mô tả mới")]}, {})],
+        graph,
+        method=method,
+        entity_chunks=chunks,
+    )
+
+    assert _sources(graph.nodes[MINISTRY]) == expected
+    assert chunks.data[MINISTRY]["chunk_ids"] == expected
+
+
+@pytest.mark.parametrize("stored", [[], ["s0"]])
+async def test_relation_keeps_sources_only_the_graph_knows(stored):
+    graph = _FakeGraph()
+    graph.edges[(DECREE, MINISTRY)] = {**_edge("g0", "Do Bộ ban hành", True)}
+    key = operate.make_relation_chunk_key(DECREE, MINISTRY, directed=True)
+    chunks = _FakeChunkStorage({key: stored} if stored else None)
+
+    await _merge(
+        [({}, {(DECREE, MINISTRY): [_edge("c0", "Mô tả mới", True)]})],
+        graph,
+        method="KEEP",
+        relation_chunks=chunks,
+    )
+
+    assert _sources(graph.edges[(DECREE, MINISTRY)]) == [*stored, "g0", "c0"]
+
+
+@pytest.mark.parametrize("stored", [[], ["s0"]])
+async def test_endpoint_of_a_new_relation_keeps_its_graph_sources(stored):
+    graph = _FakeGraph({MINISTRY: _stored_node("g0")})
+    chunks = _FakeChunkStorage({MINISTRY: stored} if stored else None)
+
+    await _merge(
+        [({}, {(DECREE, MINISTRY): [_edge("c0", "Do Bộ ban hành", True)]})],
+        graph,
+        method="KEEP",
+        entity_chunks=chunks,
+    )
+
+    assert _sources(graph.nodes[MINISTRY]) == [*stored, "g0", "c0"]
+
+
+async def test_both_spellings_of_a_chunk_id_are_one_source():
+    graph = _FakeGraph({MINISTRY: _stored_node("chunk-a", "chunk-b")})
+    chunks = _FakeChunkStorage({MINISTRY: ["a", "b"]})
+
+    await _merge(
+        [({MINISTRY: [_node(MINISTRY, "chunk-a", "Mô tả mới")]}, {})],
+        graph,
+        limit=2,
+        method="KEEP",
+        entity_chunks=chunks,
+    )
+
+    node = graph.nodes[MINISTRY]
+    assert _sources(node) == ["a", "b"]
+    assert "Mô tả mới" in node["description"]
+
+
+async def test_opposite_relations_of_one_pair_do_not_overwrite_each_other():
+    graph = _FakeGraph()
+    back = {**_edge("c1", "Bộ chịu sự điều chỉnh", True)}
+    back.update(src_id=MINISTRY, tgt_id=DECREE, keywords="điều chỉnh")
+
+    await _merge(
+        [
+            (
+                {},
+                {
+                    (DECREE, MINISTRY): [_edge("c0", "Do Bộ ban hành", True)],
+                    (MINISTRY, DECREE): [back],
+                },
+            )
+        ],
+        graph,
+    )
+
+    (edge,) = graph.edges.values()
+    assert _sources(edge) == ["c0", "c1"]
+    assert set(edge["description"].split(GRAPH_FIELD_SEP)) == {
+        "Do Bộ ban hành",
+        "Bộ chịu sự điều chỉnh",
+    }
+    assert set(edge["keywords"].split(",")) == {"ban hành", "điều chỉnh"}

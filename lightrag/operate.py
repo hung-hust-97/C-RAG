@@ -39,6 +39,7 @@ from lightrag.utils import (
     generate_reference_list_from_chunks,
     apply_source_ids_limit,
     merge_source_ids,
+    source_id_key,
     make_relation_chunk_key,
 )
 from lightrag.base import (
@@ -1811,10 +1812,10 @@ async def _merge_nodes_then_upsert(
                     if chunk_id
                 ]
 
-        if not existing_full_source_ids:
-            existing_full_source_ids = [
-                chunk_id for chunk_id in already_source_ids if chunk_id
-            ]
+    # The chunk storage and the graph can each hold sources the other lacks
+    existing_full_source_ids = merge_source_ids(
+        existing_full_source_ids, already_source_ids
+    )
 
     # 2. Merging new source ids with existing ones
     full_source_ids = merge_source_ids(existing_full_source_ids, new_source_ids)
@@ -1833,16 +1834,14 @@ async def _merge_nodes_then_upsert(
 
     # 4. Only keep nodes not filter by apply_source_ids_limit if limit_method is KEEP
     if limit_method == SOURCE_IDS_LIMIT_METHOD_KEEP:
-        allowed_source_ids = set(source_ids)
+        allowed_source_ids = {
+            source_id_key(s) for s in (*source_ids, *existing_full_source_ids)
+        }
         filtered_nodes = []
         for dp in nodes_data:
             source_id = dp.get("source_id")
             # Skip descriptions sourced from chunks dropped by the limitation cap
-            if (
-                source_id
-                and source_id not in allowed_source_ids
-                and source_id not in existing_full_source_ids
-            ):
+            if source_id and source_id_key(source_id) not in allowed_source_ids:
                 continue
             filtered_nodes.append(dp)
         nodes_data = filtered_nodes
@@ -2141,10 +2140,10 @@ async def _merge_edges_then_upsert(
                     if chunk_id
                 ]
 
-        if not existing_full_source_ids:
-            existing_full_source_ids = [
-                chunk_id for chunk_id in already_source_ids if chunk_id
-            ]
+    # The chunk storage and the graph can each hold sources the other lacks
+    existing_full_source_ids = merge_source_ids(
+        existing_full_source_ids, already_source_ids
+    )
 
     # 2. Merge new source ids with existing ones
     full_source_ids = merge_source_ids(existing_full_source_ids, new_source_ids)
@@ -2166,16 +2165,14 @@ async def _merge_edges_then_upsert(
 
     # 4. Only keep edges with source_id in the final source_ids list if in KEEP mode
     if limit_method == SOURCE_IDS_LIMIT_METHOD_KEEP:
-        allowed_source_ids = set(source_ids)
+        allowed_source_ids = {
+            source_id_key(s) for s in (*source_ids, *existing_full_source_ids)
+        }
         filtered_edges = []
         for dp in edges_data:
             source_id = dp.get("source_id")
             # Skip relationship fragments sourced from chunks dropped by keep oldest cap
-            if (
-                source_id
-                and source_id not in allowed_source_ids
-                and source_id not in existing_full_source_ids
-            ):
+            if source_id and source_id_key(source_id) not in allowed_source_ids:
                 continue
             filtered_edges.append(dp)
         edges_data = filtered_edges
@@ -2491,12 +2488,11 @@ async def _merge_edges_then_upsert(
                 if existing_entity_chunks_cache is not None:
                     existing_entity_chunks_cache[need_insert_id] = existing_full_source_ids
 
-            # If not in entity_chunks_storage, get from graph database
-            if not existing_full_source_ids:
-                if existing_node.get("source_id"):
-                    existing_full_source_ids = existing_node["source_id"].split(
-                        GRAPH_FIELD_SEP
-                    )
+            # The chunk storage and the graph can each hold sources the other lacks
+            existing_full_source_ids = merge_source_ids(
+                existing_full_source_ids,
+                (existing_node.get("source_id") or "").split(GRAPH_FIELD_SEP),
+            )
 
             # 2. Merge with new source_ids from this relationship
             new_source_ids_from_relation = [
@@ -3213,12 +3209,24 @@ async def merge_nodes_and_edges(
             pipeline_status["latest_message"] = log_message
             pipeline_status["history_messages"].append(log_message)
 
-    edge_keys = list(all_edges.keys())
+    # The graph holds one edge per pair: A->B and B->A in one batch would overwrite each
+    # other, so the second direction is merged in a later batch, on top of the first.
+    first_keys: dict[tuple, None] = {}
+    reverse_keys = []
+    for edge_key in all_edges:
+        if (edge_key[1], edge_key[0]) in first_keys:
+            reverse_keys.append(edge_key)
+        else:
+            first_keys[edge_key] = None
+    edge_key_batches = [
+        keys[i : i + BATCH_SIZE]
+        for keys in (list(first_keys), reverse_keys)
+        for i in range(0, len(keys), BATCH_SIZE)
+    ]
     processed_edges = []
     all_added_entities = []
 
-    for i in range(0, len(edge_keys), BATCH_SIZE):
-        batch_edge_keys = edge_keys[i : i + BATCH_SIZE]
+    for batch_edge_keys in edge_key_batches:
 
         if pipeline_status is not None and pipeline_status_lock is not None:
             async with pipeline_status_lock:

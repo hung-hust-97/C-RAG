@@ -3086,6 +3086,11 @@ def normalize_source_ids_limit_method(method: str | None) -> str:
     return normalized
 
 
+def source_id_key(source_id: str) -> str:
+    """Return the same key for both spellings of a chunk ID: "chunk-<uuid>" and "<uuid>"."""
+    return source_id.removeprefix("chunk-")
+
+
 def merge_source_ids(
     existing_ids: Iterable[str] | None, new_ids: Iterable[str] | None
 ) -> list[str]:
@@ -3100,8 +3105,9 @@ def merge_source_ids(
         for source_id in sequence:
             if not source_id:
                 continue
-            if source_id not in seen:
-                seen.add(source_id)
+            key = source_id_key(source_id)
+            if key not in seen:
+                seen.add(key)
                 merged.append(source_id)
 
     return merged

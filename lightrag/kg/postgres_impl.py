@@ -1176,12 +1176,8 @@ class PGKVStorage(BaseKVStorage):
             return []
 
         if is_namespace(self.namespace, NameSpace.KV_STORE_RELATION_CHUNKS):
-            results = []
-            for doc_id in ids:
-                res = await self.get_by_id(doc_id)
-                if res:
-                    results.append(res)
-            return results
+            # One entry per requested key, None when missing: callers match them by position
+            return [await self.get_by_id(doc_id) or None for doc_id in ids]
 
         sql = SQL_TEMPLATES["get_by_ids_" + self.namespace]
         target_ids = ids

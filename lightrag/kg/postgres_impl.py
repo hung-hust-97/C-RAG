@@ -30,7 +30,7 @@ from ..base import (
     DocStatusStorage,
 )
 from ..namespace import NameSpace, is_namespace
-from ..utils import logger
+from ..utils import compute_mdhash_id, logger, parse_relation_chunk_key
 from ..kg.shared_storage import get_data_init_lock
 
 # use the .env that is inside the current folder
@@ -1064,6 +1064,53 @@ class PGKVStorage(BaseKVStorage):
             self.db = None
 
     ################ QUERY METHODS ################
+    def _holds_chunk_lists(self) -> bool:
+        return is_namespace(
+            self.namespace, NameSpace.KV_STORE_ENTITY_CHUNKS
+        ) or is_namespace(self.namespace, NameSpace.KV_STORE_RELATION_CHUNKS)
+
+    def _kg_row_ids(self, key: str) -> list[uuid.UUID]:
+        """Row ids of the entity or relation behind a chunk list key.
+
+        Never look these up by name: stored names are cut to 1000 characters, so long
+        names that start alike would share their chunks.
+        """
+        if is_namespace(self.namespace, NameSpace.KV_STORE_ENTITY_CHUNKS):
+            prefix, contents = "ent-", [key]
+        else:
+            try:
+                entity1, entity2 = parse_relation_chunk_key(key)
+            except ValueError:
+                return []
+            prefix, contents = "rel-", [entity1 + entity2, entity2 + entity1]
+        return [
+            to_uuid(compute_mdhash_id(content, prefix=prefix, workspace=self.workspace))
+            for content in contents
+        ]
+
+    async def _get_chunk_lists(self, keys: list[str]) -> list[dict[str, Any] | None]:
+        """One entry per requested key, None when missing: callers match them by position."""
+        row_ids = [self._kg_row_ids(key) for key in keys]
+        rows = await self.db.query(
+            SQL_TEMPLATES["get_by_ids_" + self.namespace],
+            [[row_id for ids in row_ids for row_id in ids]],
+            multirows=True,
+        )
+        chunks_by_row: dict[str, list[str]] = {}
+        for row in rows or []:
+            chunk_ids = row["chunk_ids"]
+            chunks_by_row[str(row["id"])] = (
+                json.loads(chunk_ids) if isinstance(chunk_ids, str) else chunk_ids
+            )
+
+        results: list[dict[str, Any] | None] = []
+        for key, ids in zip(keys, row_ids):
+            chunk_ids = list(
+                dict.fromkeys(c for i in ids for c in chunks_by_row.get(str(i), []))
+            )
+            results.append({"id": key, "chunk_ids": chunk_ids} if chunk_ids else None)
+        return results
+
     async def get_by_id(self, id: str) -> dict[str, Any] | None:
         """Get data by id."""
         if is_namespace(
@@ -1071,34 +1118,8 @@ class PGKVStorage(BaseKVStorage):
         ) or is_namespace(self.namespace, NameSpace.KV_STORE_FULL_RELATIONS):
             return None
 
-        if is_namespace(self.namespace, NameSpace.KV_STORE_RELATION_CHUNKS):
-            from ..utils import parse_relation_chunk_key
-
-            try:
-                entity1, entity2 = parse_relation_chunk_key(id)
-            except Exception:
-                entity1, entity2 = id, id
-
-            sql = SQL_TEMPLATES["get_by_id_relation_chunks"]
-            params = {
-                "workspace": to_uuid(self.workspace),
-                "entity1": entity1,
-                "entity2": entity2,
-            }
-            response = await self.db.query(sql, list(params.values()))
-            if response:
-                chunk_ids = response.get("chunk_ids")
-                if chunk_ids is None:
-                    return None
-                if isinstance(chunk_ids, str):
-                    try:
-                        chunk_ids = json.loads(chunk_ids)
-                    except json.JSONDecodeError:
-                        chunk_ids = []
-                if not chunk_ids:
-                    return None
-                response["chunk_ids"] = chunk_ids
-            return response if response else None
+        if self._holds_chunk_lists():
+            return (await self._get_chunk_lists([id]))[0]
 
         sql = SQL_TEMPLATES["get_by_id_" + self.namespace]
         target_id = id
@@ -1152,16 +1173,6 @@ class PGKVStorage(BaseKVStorage):
                 "update_time": create_time if update_time == 0 else update_time,
             }
 
-        if response and is_namespace(self.namespace, NameSpace.KV_STORE_ENTITY_CHUNKS):
-            # Parse chunk_ids JSON string back to list
-            chunk_ids = response.get("chunk_ids", [])
-            if isinstance(chunk_ids, str):
-                try:
-                    chunk_ids = json.loads(chunk_ids)
-                except json.JSONDecodeError:
-                    chunk_ids = []
-            response["chunk_ids"] = chunk_ids
-
         return response if response else None
 
     # Query by id
@@ -1175,9 +1186,8 @@ class PGKVStorage(BaseKVStorage):
         ) or is_namespace(self.namespace, NameSpace.KV_STORE_FULL_RELATIONS):
             return []
 
-        if is_namespace(self.namespace, NameSpace.KV_STORE_RELATION_CHUNKS):
-            # One entry per requested key, None when missing: callers match them by position
-            return [await self.get_by_id(doc_id) or None for doc_id in ids]
+        if self._holds_chunk_lists():
+            return await self._get_chunk_lists(ids)
 
         sql = SQL_TEMPLATES["get_by_ids_" + self.namespace]
         target_ids = ids
@@ -1576,47 +1586,12 @@ class PGKVStorage(BaseKVStorage):
                 )
                 return
 
-            # 4. KV_STORE_ENTITY_CHUNKS (chunk mapping to entity)
-            elif is_namespace(self.namespace, NameSpace.KV_STORE_ENTITY_CHUNKS):
+            # 4. KV_STORE_ENTITY_CHUNKS / KV_STORE_RELATION_CHUNKS (chunk mapping)
+            elif self._holds_chunk_lists():
+                row_ids = [row_id for key in ids for row_id in self._kg_row_ids(key)]
                 await self.db.execute(
-                    """
-                    DELETE FROM tbl_chunk_entity 
-                    WHERE entity_id IN (
-                        SELECT id FROM tbl_lightrag_entity 
-                        WHERE workspace_id = $1 AND name = ANY($2)
-                    )
-                    """,
-                    [to_uuid(self.workspace), ids],
+                    SQL_TEMPLATES["delete_" + self.namespace], [row_ids]
                 )
-                return
-
-            # 5. KV_STORE_RELATION_CHUNKS (chunk mapping to relation)
-            elif is_namespace(self.namespace, NameSpace.KV_STORE_RELATION_CHUNKS):
-                from ..utils import parse_relation_chunk_key
-
-                for rel_id in ids:
-                    try:
-                        entity1, entity2 = parse_relation_chunk_key(rel_id)
-                    except Exception:
-                        entity1, entity2 = rel_id, rel_id
-
-                    await self.db.execute(
-                        """
-                        DELETE FROM tbl_chunk_relation 
-                        WHERE relation_id IN (
-                            SELECT r.id 
-                            FROM tbl_lightrag_relation r
-                            JOIN tbl_lightrag_entity e1 ON r.source_entity_id = e1.id
-                            JOIN tbl_lightrag_entity e2 ON r.target_entity_id = e2.id
-                            WHERE r.workspace_id = $1 
-                              AND (
-                                (e1.name = $2 AND e2.name = $3) OR 
-                                (e1.name = $3 AND e2.name = $2)
-                              )
-                        )
-                        """,
-                        [to_uuid(self.workspace), entity1, entity2],
-                    )
                 return
 
             # Fallback for any other namespaces
@@ -3022,20 +2997,6 @@ SQL_TEMPLATES = {
                                 EXTRACT(EPOCH FROM update_time)::BIGINT AS update_time
                                 FROM tbl_lightrag_llm_cache WHERE workspace_id=$1 AND id=$2
                                """,
-    "get_by_id_entity_chunks": """SELECT e.name AS id, jsonb_agg(c.chunk_id) AS chunk_ids
-                                  FROM tbl_lightrag_entity e
-                                  JOIN tbl_chunk_entity c ON e.id = c.entity_id
-                                  WHERE e.workspace_id=$1 AND e.name=$2
-                                  GROUP BY e.name
-                               """,
-    "get_by_id_relation_chunks": """
-        SELECT $2::text || '<SEP>' || $3::text AS id, jsonb_agg(cr.chunk_id) AS chunk_ids
-        FROM tbl_lightrag_entity e1
-        JOIN tbl_lightrag_entity e2 ON e2.workspace_id = $1 AND ((e1.name = $2 AND e2.name = $3) OR (e1.name = $3 AND e2.name = $2))
-        JOIN tbl_lightrag_relation r ON r.workspace_id = $1 AND r.source_entity_id = e1.id AND r.target_entity_id = e2.id
-        JOIN tbl_chunk_relation cr ON cr.relation_id = r.id
-        WHERE e1.workspace_id = $1
-    """,
     "get_by_ids_full_docs": """SELECT document_id AS id, COALESCE(content_summary, '') AS content,
                                  COALESCE(document_name, '') AS file_path
                                  FROM tbl_document WHERE workspace_id=$1 AND document_id = ANY($2)
@@ -3061,12 +3022,16 @@ SQL_TEMPLATES = {
                                  EXTRACT(EPOCH FROM update_time)::BIGINT AS update_time
                                  FROM tbl_lightrag_llm_cache WHERE workspace_id=$1 AND id = ANY($2)
                                 """,
-    "get_by_ids_entity_chunks": """SELECT e.name AS id, jsonb_agg(c.chunk_id) AS chunk_ids
-                                   FROM tbl_lightrag_entity e
-                                   JOIN tbl_chunk_entity c ON e.id = c.entity_id
-                                   WHERE e.workspace_id=$1 AND e.name = ANY($2)
-                                   GROUP BY e.name
+    "get_by_ids_entity_chunks": """SELECT entity_id AS id, jsonb_agg(chunk_id) AS chunk_ids
+                                   FROM tbl_chunk_entity WHERE entity_id = ANY($1)
+                                   GROUP BY entity_id
                                 """,
+    "get_by_ids_relation_chunks": """SELECT relation_id AS id, jsonb_agg(chunk_id) AS chunk_ids
+                                     FROM tbl_chunk_relation WHERE relation_id = ANY($1)
+                                     GROUP BY relation_id
+                                  """,
+    "delete_entity_chunks": "DELETE FROM tbl_chunk_entity WHERE entity_id = ANY($1)",
+    "delete_relation_chunks": "DELETE FROM tbl_chunk_relation WHERE relation_id = ANY($1)",
     "upsert_text_chunk": """INSERT INTO tbl_lightrag_document_chunk (document_id, id, tokens, order_index, content, parent_section, create_time, update_time)
                             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
                             ON CONFLICT (id) DO UPDATE SET

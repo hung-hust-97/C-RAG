@@ -125,7 +125,7 @@ services:
     depends_on: [ etcd1, etcd2, etcd3, milvus-mixcoord-1 ]
     deploy:
       resources:
-        limits: { memory: 60G }
+        limits: { memory: 72G }
         reservations: { memory: 35G }
     networks: [ milvus_net ]
 

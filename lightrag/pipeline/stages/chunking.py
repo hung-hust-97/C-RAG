@@ -121,7 +121,13 @@ def _ensure_event_doc_id(event: PipelineStageEvent) -> None:
     raise ValueError("Pipeline chunking event requires doc_id or legal_document_id")
 
 
-def _compute_chunk_id(content: str, event: PipelineStageEvent) -> str:
+def _compute_chunk_id(content: str, event: PipelineStageEvent, *, is_legal: bool) -> str:
+    """Content-based chunk id, scoped to the document unless the document is legal.
+
+    A general document re-uploaded under a new id repeats most of its chunks. With ids
+    shared across documents those rows stay with the old document and vanish when it is
+    deleted. Legal ids stay content-only: existing vectors and graph sources use them.
+    """
     workspace = event.workspace_id
     if event.generation_id is not None:
         if not event.storage_workspace_id:
@@ -129,6 +135,8 @@ def _compute_chunk_id(content: str, event: PipelineStageEvent) -> str:
                 "Generation chunking event requires storage_workspace_id"
             )
         workspace = event.storage_workspace_id
+    if not is_legal:
+        content = f"{event.doc_id}\n{content}"
     return compute_mdhash_id(content, prefix="chunk-", workspace=workspace)
 
 
@@ -558,13 +566,13 @@ async def run_chunking_stage(event: PipelineStageEvent, context: Any) -> StageRe
                     return joined
         return None
 
+    is_legal_doc = str(doc_type).strip().lower() == "legal"
     for index, chunk in enumerate(chunking_result):
         if "chunk_order_index" not in chunk:
             chunk["chunk_order_index"] = index
-        chunk_id = _compute_chunk_id(chunk["content"], event)
+        chunk_id = _compute_chunk_id(chunk["content"], event, is_legal=is_legal_doc)
         parent_section = _resolve_parent_section(chunk)
 
-        is_legal_doc = str(doc_type).strip().lower() == "legal"
         if is_legal_doc:
             chunk_status = (
                 chunk.get("clause_status")

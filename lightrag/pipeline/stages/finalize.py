@@ -19,6 +19,7 @@ from kafka_worker.models import KmsEvent
 from kafka_worker.partitioned_publish import publish_pipeline_event
 
 from lightrag.legal_document.stale_kg import prune_detached_legal_chunk_kg
+from lightrag.pipeline.legal_db_sync import mirror_legal_document
 
 from .common import get_rag_for_event
 
@@ -437,6 +438,17 @@ def _build_success_result(event: PipelineStageEvent, chunks_count: int) -> Stage
 async def run_finalize_stage(event: PipelineStageEvent, context: Any) -> StageResult:
     doc_type = _detect_doc_type(event)
     error_info = event.metadata.get("error")
+
+    legal_document_id = _safe_int(str(event.doc_id).removeprefix("legal-"))
+    if (
+        doc_type == "legal"
+        and legal_document_id is not None
+        and not error_info
+        and event.generation_id is None
+        and str(getattr(event, "status", "")).upper() != "DUPLICATED"
+    ):
+        # Before KMS hears PROCESSED, so the chunks are there when it starts answering from them
+        await mirror_legal_document(legal_document_id)
 
     await _publish_finalize_events(
         event=event,

@@ -21,6 +21,7 @@ from kafka_worker.models import KmsEvent
 from lightrag.pipeline.models import PipelineStageEvent, StageName
 from lightrag.pipeline.partitioning import create_partition_allocator_from_env
 from lightrag.pipeline.coordinator import create_coordinator_from_env
+from lightrag.pipeline.legal_db_sync import pull_legal_document
 from lightrag.kg.postgres_impl import ClientManager, UnknownWorkspaceError
 from lightrag.kg.postgres_impl import to_uuid
 from kafka_worker.partitioned_publish import publish_pipeline_event
@@ -206,6 +207,14 @@ class IngressAdapter:
             return
             
         is_legal = (doc_type == "legal")
+        if is_legal:
+            # The KMS of a secondary database may have imported it: chunks are written to home
+            try:
+                await pull_legal_document(
+                    int(doc_id.removeprefix("legal-")), extraction=stage_name == StageName.EXTRACTION
+                )
+            except Exception as e:
+                logger.error(f"Failed to pull legal document {doc_id} from a secondary database: {e}")
         try:
             terminal = await is_terminal_status(doc_id, kms_event.workspace_id, is_legal)
         except UnknownWorkspaceError as e:

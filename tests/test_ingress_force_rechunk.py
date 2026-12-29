@@ -18,6 +18,7 @@ def _make_adapter(monkeypatch, run_finalized: bool = False, completed_stages: tu
         side_effect=lambda run_id, stages: all(str(getattr(s, "value", s)) in done for s in stages)
     )
     monkeypatch.setattr(ingress, "create_coordinator_from_env", lambda: coordinator)
+    monkeypatch.setattr(ingress, "pull_legal_document", AsyncMock())
     monkeypatch.delenv("PIPELINE_PAUSED_STAGES", raising=False)
     adapter = ingress.IngressAdapter()
     adapter.producer = MagicMock()

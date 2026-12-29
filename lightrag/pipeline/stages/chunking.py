@@ -126,7 +126,8 @@ def _compute_chunk_id(content: str, event: PipelineStageEvent, *, is_legal: bool
 
     A general document re-uploaded under a new id repeats most of its chunks. With ids
     shared across documents those rows stay with the old document and vanish when it is
-    deleted. Legal ids stay content-only: existing vectors and graph sources use them.
+    deleted. Legal ids stay content-only: existing vectors and graph sources use them. Only
+    a chunk another legal document already owns is scoped (scope_shared_legal_chunks).
     """
     workspace = event.workspace_id
     if event.generation_id is not None:
@@ -138,6 +139,43 @@ def _compute_chunk_id(content: str, event: PipelineStageEvent, *, is_legal: bool
     if not is_legal:
         content = f"{event.doc_id}\n{content}"
     return compute_mdhash_id(content, prefix="chunk-", workspace=workspace)
+
+
+SHARED_LEGAL_CHUNKS_SQL = (
+    "SELECT id FROM tbl_lightrag_document_chunk WHERE id = ANY($1::uuid[]) "
+    "AND legal_document_id IS NOT NULL AND legal_document_id <> $2"
+)
+
+
+def scope_shared_legal_chunks(
+    chunks: dict[str, dict[str, Any]], shared_ids: set[str], event: PipelineStageEvent
+) -> dict[str, dict[str, Any]]:
+    """Give the chunks another legal document owns an id of this document.
+
+    Two documents often repeat an article word for word (a consolidated text and the decree
+    it consolidates). A chunk row has one owner, so with a content-only id the second
+    document would be stored without that article.
+    """
+    return {
+        _compute_chunk_id(chunk["content"], event, is_legal=False)
+        if chunk_id.removeprefix("chunk-") in shared_ids
+        else chunk_id: chunk
+        for chunk_id, chunk in chunks.items()
+    }
+
+
+async def _scope_shared_legal_chunks(
+    rag: Any, legal_document_id: int, chunks: dict[str, dict[str, Any]], event: PipelineStageEvent
+) -> dict[str, dict[str, Any]]:
+    db = getattr(rag.text_chunks, "db", None)
+    if db is None:
+        return chunks
+    rows = await db.query(
+        SHARED_LEGAL_CHUNKS_SQL,
+        [[chunk_id.removeprefix("chunk-") for chunk_id in chunks], int(legal_document_id)],
+        multirows=True,
+    )
+    return scope_shared_legal_chunks(chunks, {str(row["id"]) for row in rows or []}, event)
 
 
 async def _detach_stale_legal_chunks(
@@ -615,12 +653,23 @@ async def run_chunking_stage(event: PipelineStageEvent, context: Any) -> StageRe
     if not chunks:
         raise ValueError(f"No chunks generated for doc_id={event.doc_id}")
 
+    scope_shared = is_legal_doc and legal_document_id and event.generation_id is None
+    if scope_shared:
+        chunks = await _scope_shared_legal_chunks(rag, legal_document_id, chunks, event)
     chunk_ids = list(chunks.keys())
     stale_entity_ids: list[str] = []
     detached_chunk_ids: list[str] = []
     if str(doc_type).strip().lower() != "legal" and event.generation_id is None:
         stale_entity_ids = await _delete_stale_general_chunks(rag, event.doc_id, chunk_ids)
     await rag.text_chunks.upsert(chunks)
+    if scope_shared:
+        # A document chunked at the same moment may have taken one of the ids meanwhile
+        scoped = await _scope_shared_legal_chunks(rag, legal_document_id, chunks, event)
+        lost = {chunk_id: scoped[chunk_id] for chunk_id in scoped if chunk_id not in chunks}
+        if lost:
+            await rag.text_chunks.upsert(lost)
+            chunks = scoped
+            chunk_ids = list(chunks.keys())
     if (
         str(doc_type).strip().lower() == "legal"
         and legal_document_id

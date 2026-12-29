@@ -1348,6 +1348,9 @@ class PGKVStorage(BaseKVStorage):
                         update_time = EXCLUDED.update_time,
                         tokens = EXCLUDED.tokens,
                         order_index = EXCLUDED.order_index
+                    WHERE COALESCE(
+                        tbl_lightrag_document_chunk.legal_document_id, EXCLUDED.legal_document_id
+                    ) = EXCLUDED.legal_document_id
                 """
             else:
                 upsert_sql = SQL_TEMPLATES["upsert_text_chunk"]

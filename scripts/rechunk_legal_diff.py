@@ -29,7 +29,13 @@ import numpy as np  # noqa: E402
 
 from kafka_worker.helper.helpers import close_cached_rag_instances  # noqa: E402
 from lightrag.pipeline.models import StageName  # noqa: E402
-from lightrag.pipeline.stages.chunking import _detach_stale_legal_chunks  # noqa: E402
+from lightrag.pipeline.legal_db_sync import mirror_legal_document  # noqa: E402
+from lightrag.pipeline.models import PipelineStageEvent  # noqa: E402
+from lightrag.pipeline.stages.chunking import (  # noqa: E402
+    SHARED_LEGAL_CHUNKS_SQL,
+    _detach_stale_legal_chunks,
+    scope_shared_legal_chunks,
+)
 from scripts.rebuild_legal_chunks import (  # noqa: E402
     SOURCE_COLLECTION,
     _CaptureContext,
@@ -393,6 +399,10 @@ async def run_diff(args: argparse.Namespace) -> None:
                     )
 
                 new_chunks = await capture_chunks(context, doc, args.tag)
+                shared_ids = await _shared_ids(conn, doc_id, new_chunks)
+                new_chunks = scope_shared_legal_chunks(
+                    new_chunks, shared_ids, _scoping_event(doc)
+                )
                 old_rows = await conn.fetch(
                     "SELECT id, order_index, parent_section "
                     "FROM tbl_lightrag_document_chunk "
@@ -542,6 +552,192 @@ async def run_diff(args: argparse.Namespace) -> None:
         f"added={total_added} shared_owned={total_shared_owned} "
         f"stale={total_stale} kept_changed={total_kept_changed} "
         f"secs={elapsed:.1f} docs_per_s={processed / elapsed:.2f}",
+        flush=True,
+    )
+
+
+def _scoping_event(doc: Mapping[str, Any]) -> PipelineStageEvent:
+    return PipelineStageEvent(
+        run_id=str(doc["id"]), workspace_id=doc["workspace_id"], doc_id=str(doc["id"]),
+        doc_type="legal", stage=StageName.CHUNKING,
+    )
+
+
+async def _shared_ids(conn: Any, doc_id: int, chunks: Iterable[str]) -> set[str]:
+    rows = await conn.fetch(
+        SHARED_LEGAL_CHUNKS_SQL, [cid.removeprefix("chunk-") for cid in chunks], doc_id
+    )
+    return {str(row["id"]) for row in rows}
+
+
+def _plain_text(content: str) -> str:
+    return " ".join(clean_for_embedding(content).split()).lower()
+
+
+def plan_shared_backfill(
+    new_chunks: Mapping[str, Mapping[str, Any]],
+    shared_ids: set[str],
+    old_rows: Iterable[Mapping[str, Any]],
+    event: PipelineStageEvent,
+) -> tuple[dict[str, tuple[str, dict[str, Any]]], dict[str, int], int]:
+    """Decide what a document lost to documents that repeat its text.
+
+    Returns (missing, reorder, covered): ``missing`` maps the document's own chunk id to
+    (twin chunk id, chunk) for shared chunks it has no copy of; ``reorder`` holds the
+    positions another document overwrote; ``covered`` counts shared chunks whose text the
+    document already stores, split differently by an earlier chunker.
+    """
+    old = {_normalize_chunk_id(row["id"]): row for row in old_rows}
+    stored_text = " ".join(
+        _plain_text(row["content"])
+        for row in sorted(old.values(), key=lambda row: row["order_index"] or 0)
+    )
+    scoped = scope_shared_legal_chunks(dict(new_chunks), shared_ids, event)
+    taken = {row["order_index"] for row in old.values()}
+    free = [i for i in range(max(taken, default=-1) + 1) if i not in taken]
+
+    missing: dict[str, tuple[str, dict[str, Any]]] = {}
+    covered = 0
+    for twin, own in zip(new_chunks, scoped):
+        if own == twin or own in old:
+            continue
+        chunk = dict(new_chunks[twin])
+        if _plain_text(chunk["content"]) in stored_text:
+            covered += 1
+            continue
+        order = chunk["chunk_order_index"]
+        if order in taken and free:
+            order = min(free, key=lambda i: abs(i - order))
+        if order in free:
+            free.remove(order)
+        taken.add(order)
+        missing[own] = (twin, {**chunk, "chunk_order_index": order})
+
+    reorder: dict[str, int] = {}
+    # Positions are comparable only when the current chunker still cuts the document the same way
+    if set(old) <= set(scoped) and set(scoped) - set(old) <= set(missing):
+        reorder = {
+            cid: chunk["chunk_order_index"]
+            for cid, chunk in scoped.items()
+            if cid in old and old[cid]["order_index"] != chunk["chunk_order_index"]
+        }
+        if reorder:
+            missing = {
+                own: (twin, {**chunk, "chunk_order_index": new_chunks[twin]["chunk_order_index"]})
+                for own, (twin, chunk) in missing.items()
+            }
+    return missing, reorder, covered
+
+
+async def _write_shared_backfill(
+    rag: Any,
+    conn: Any,
+    milvus_client: Any,
+    vector_field: str,
+    missing: Mapping[str, tuple[str, dict[str, Any]]],
+    reorder: Mapping[str, int],
+) -> None:
+    if missing:
+        twins = [twin for twin, _ in missing.values()]
+        found = await asyncio.to_thread(
+            milvus_client.get, SOURCE_COLLECTION, ids=twins, output_fields=["id", vector_field]
+        )
+        # Same text, same vector: nothing has to be embedded again
+        vectors = {row["id"]: row[vector_field] for row in found}
+        without = sorted({twin for twin in twins if twin not in vectors})
+        if without:
+            raise ValueError(f"No vector for shared chunks {without[:3]} ({len(without)})")
+        await rag.text_chunks.upsert({own: chunk for own, (_, chunk) in missing.items()})
+        pairs = (
+            [own.removeprefix("chunk-") for own in missing],
+            [twin.removeprefix("chunk-") for twin in twins],
+        )
+        for table, column in (("tbl_chunk_entity", "entity_id"), ("tbl_chunk_relation", "relation_id")):
+            await conn.execute(
+                f"INSERT INTO {table} (chunk_id, {column}) SELECT p.own, t.{column} "
+                f"FROM unnest($1::uuid[], $2::uuid[]) AS p(own, twin) JOIN {table} t ON t.chunk_id = p.twin "
+                "ON CONFLICT DO NOTHING",
+                *pairs,
+            )
+        vdb = rag.chunks_vdb
+        now = int(time.time())
+        rows = [
+            build_milvus_row(
+                own, chunk, vdb.workspace, set(vdb.meta_fields), list(vectors[twin]), now
+            )
+            for own, (twin, chunk) in missing.items()
+        ]
+        for batch in slice_rows_by_json_bytes(rows, MAX_MILVUS_UPSERT_BYTES):
+            await asyncio.to_thread(
+                milvus_client.upsert, collection_name=SOURCE_COLLECTION, data=batch
+            )
+    if reorder:
+        await conn.executemany(
+            "UPDATE tbl_lightrag_document_chunk SET order_index = $2, update_time = NOW() WHERE id = $1::uuid",
+            [(cid.removeprefix("chunk-"), order) for cid, order in reorder.items()],
+        )
+
+
+async def backfill_shared(args: argparse.Namespace) -> None:
+    """Add only the chunks a document lost to another one with the same text."""
+    state_dir = STATE_BASE_DIR / f"shared-{args.tag}"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    done_file, changes_file = state_dir / "done.txt", state_dir / "changes.jsonl"
+    done = set(_load_doc_ids(done_file)) if done_file.exists() else set()
+    todo = [doc_id for doc_id in _load_doc_ids(Path(args.doc_ids_file)) if doc_id not in done]
+    context, conn, milvus_client = _CaptureContext(), await _pg(), _milvus()
+    vector_field = _detect_vector_field(milvus_client, SOURCE_COLLECTION)
+    totals: dict[str, int] = defaultdict(int)
+    started = time.time()
+    try:
+        for doc_id in todo:
+            try:
+                doc = dict(await conn.fetchrow(DOC_SELECT_SQL, doc_id))
+                new_chunks = await capture_chunks(context, doc, args.tag)
+                old_rows = await conn.fetch(
+                    "SELECT id, order_index, content FROM tbl_lightrag_document_chunk "
+                    "WHERE legal_document_id = $1",
+                    doc_id,
+                )
+                shared_ids = await _shared_ids(conn, doc_id, new_chunks)
+                missing, reorder, covered = plan_shared_backfill(
+                    new_chunks, shared_ids, old_rows, _scoping_event(doc)
+                )
+                if (missing or reorder) and not args.dry_run:
+                    rag = context._rags[doc["workspace_id"]]
+                    await rag.initialize_storages(profile=StageName.CHUNK_EMBEDDING)
+                    await _write_shared_backfill(
+                        rag, conn, milvus_client, vector_field, missing, reorder
+                    )
+                    await mirror_legal_document(doc_id)
+                record = {
+                    "doc_id": doc_id, "stored": len(old_rows), "missing": len(missing),
+                    "reorder": len(reorder), "covered": covered,
+                    "added": {own: twin for own, (twin, _) in missing.items()},
+                    "order_before": {
+                        cid: row["order_index"] for row in old_rows
+                        if (cid := _normalize_chunk_id(row["id"])) in reorder
+                    },
+                }
+                with changes_file.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(record) + "\n")
+                with done_file.open("a", encoding="utf-8") as fh:
+                    fh.write(f"{doc_id}\n")
+                totals["docs"] += 1
+                totals["changed"] += bool(missing or reorder)
+                for key in ("missing", "reorder", "covered"):
+                    totals[key] += record[key]
+            except Exception as exc:
+                totals["failed"] += 1
+                logger.exception("Failed to backfill doc_id=%s", doc_id)
+                with (state_dir / "failed.tsv").open("a", encoding="utf-8") as fh:
+                    fh.write(f"{doc_id}\t{type(exc).__name__}: {str(exc)[:200]}\n")
+    finally:
+        await conn.close()
+        await close_cached_rag_instances()
+    print(
+        f"BACKFILL DONE tag={args.tag} dry_run={args.dry_run} {dict(totals)} "
+        f"secs={time.time() - started:.0f}",
         flush=True,
     )
 
@@ -791,6 +987,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Milliseconds to sleep between embedding batches (default: 200)",
     )
 
+    p_shared = sub.add_parser(
+        "backfill-shared",
+        help="Add only the chunks documents lost to others repeating their text",
+    )
+    p_shared.add_argument("--tag", required=True, help="Run tag (state dir shared-<tag>)")
+    p_shared.add_argument("--doc-ids-file", required=True, help="Legal document IDs, one per line")
+    p_shared.add_argument("--dry-run", action="store_true", help="Record the plan without writing")
+
     p_repair = sub.add_parser(
         "repair-shared",
         help="Restore Milvus metadata for shared chunks owned by another PG doc",
@@ -818,6 +1022,8 @@ def main() -> None:
         asyncio.run(select_candidates(args))
     elif args.command == "run":
         asyncio.run(run_diff(args))
+    elif args.command == "backfill-shared":
+        asyncio.run(backfill_shared(args))
     elif args.command == "repair-shared":
         asyncio.run(repair_shared(args))
 

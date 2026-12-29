@@ -57,7 +57,7 @@ services:
   milvus-mixcoord-1: &mixcoord-common
     image: milvusdb/milvus:v2.6.21
     container_name: crag-remote-mixcoord-1
-    restart: "on-failure:5"
+    restart: unless-stopped
     logging: { driver: "json-file", options: { max-size: "50m", max-file: "3" } }
     command: [ "milvus", "run", "mixcoord" ]
     environment: &milvus-env
@@ -87,7 +87,7 @@ services:
   milvus-proxy:
     image: milvusdb/milvus:v2.6.21
     container_name: crag-remote-proxy
-    restart: "on-failure:5"
+    restart: unless-stopped
     logging: { driver: "json-file", options: { max-size: "50m", max-file: "3" } }
     stop_grace_period: 60s
     command: [ "milvus", "run", "proxy" ]

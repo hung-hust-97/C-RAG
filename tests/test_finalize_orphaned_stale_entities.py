@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from lightrag.pipeline.lanes import graph_wrap_up_event
 from lightrag.pipeline.models import PipelineStageEvent, StageName
 from lightrag.pipeline.stages.finalize import (
     _delete_orphaned_stale_entities,
@@ -13,6 +14,10 @@ from lightrag.pipeline.stages.finalize import (
 KEPT = "11111111-1111-1111-1111-111111111111"
 ORPHAN = "22222222-2222-2222-2222-222222222222"
 URI = "s3://pipeline_tmp/run-1/chunking/doc-1.stale-entities.jsonl"
+
+
+def _graph_wrap_up(**metadata):
+    return graph_wrap_up_event(_event(**metadata))
 
 
 def _event(doc_type="general", **metadata):
@@ -33,7 +38,9 @@ def _context_and_rag(deleted_rows):
         return_value=[{"entity_id": ORPHAN}, {"entity_id": KEPT}, {"entity_id": ORPHAN}]
     )
     context.artifact_store.cleanup_run_artifacts = AsyncMock(return_value=0)
+    context.coordinator.get_stage_outputs = AsyncMock(return_value=[])
     rag = MagicMock()
+    rag.doc_status.get_by_id = AsyncMock(return_value={"status": "PROCESSED"})
     rag.text_chunks.db.query = AsyncMock(return_value=deleted_rows)
     rag.text_chunks.db.execute = AsyncMock()
     rag.chunk_entity_relation_graph.remove_nodes = AsyncMock()
@@ -126,7 +133,7 @@ async def test_run_without_stale_chunks_or_in_a_generation_checks_nothing():
 
 
 @pytest.mark.asyncio
-async def test_finalize_sweeps_general_orphans_before_cleaning_artifacts():
+async def test_graph_wrap_up_sweeps_general_orphans_before_cleaning_artifacts():
     context, rag = _context_and_rag([_row("X")])
     rag.text_chunks.db.query.return_value = [_row("X")]
     calls = []
@@ -141,7 +148,7 @@ async def test_finalize_sweeps_general_orphans_before_cleaning_artifacts():
         "lightrag.pipeline.stages.finalize.get_rag_for_event",
         AsyncMock(return_value=rag),
     ):
-        await run_finalize_stage(_event(stale_entities_artifact_uri=URI), context)
+        await run_finalize_stage(_graph_wrap_up(stale_entities_artifact_uri=URI), context)
 
     assert calls == ["read", "cleanup"]
     rag.chunk_entity_relation_graph.remove_nodes.assert_awaited_once_with(["X"])
@@ -159,7 +166,7 @@ async def test_finalize_skips_legal_docs_and_survives_cleanup_errors():
         context.artifact_store.read_jsonl.assert_not_awaited()
 
         context.artifact_store.read_jsonl.side_effect = RuntimeError("s3 down")
-        result = await run_finalize_stage(_event(stale_entities_artifact_uri=URI), context)
+        result = await run_finalize_stage(_graph_wrap_up(stale_entities_artifact_uri=URI), context)
 
-    assert result.message == "finalized doc_id=doc-1"
+    assert result.message == "graph lane finished doc_id=doc-1"
     context.artifact_store.cleanup_run_artifacts.assert_awaited_with("run-1")

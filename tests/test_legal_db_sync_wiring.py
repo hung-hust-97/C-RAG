@@ -72,5 +72,6 @@ def test_finalize_mirrors_only_processed_legal_documents(monkeypatch, doc_id, do
     monkeypatch.setattr(finalize, "get_rag_for_event", AsyncMock(side_effect=RuntimeError("no storage")))
     event = PipelineStageEvent(run_id="r", workspace_id="w", doc_id=doc_id, doc_type=doc_type,
                                stage=StageName.FINALIZE, metadata=metadata)
-    asyncio.run(finalize.run_finalize_stage(event, SimpleNamespace(artifact_store=None)))
+    coordinator = SimpleNamespace(are_stages_complete=AsyncMock(return_value=False))
+    asyncio.run(finalize.run_finalize_stage(event, SimpleNamespace(artifact_store=None, coordinator=coordinator)))
     assert order == ([("mirror", 42)] if mirrored else []) + ["publish"]

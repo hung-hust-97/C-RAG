@@ -3737,6 +3737,10 @@ async def extract_entities(
     fail_on_too_many_skipped_chunks = _env_bool(
         "ENTITY_EXTRACTION_FAIL_ON_TOO_MANY_SKIPPED_CHUNKS", False
     )
+    if addon_params.get("entity_extraction_caller_handles_failures"):
+        # The caller reads the failed chunks from pipeline_status["failed_chunk_ids"]
+        fail_on_all_chunks_failed = False
+        fail_on_too_many_skipped_chunks = False
     legal_structured_max_input_tokens = _env_int(
         "LEGAL_STRUCTURED_MAX_INPUT_TOKENS", 650
     )
@@ -4252,6 +4256,8 @@ async def extract_entities(
                         f"{chunk_id}: entity extraction skipped after chunk error: {e}"
                     )
                     failed_chunk_errors.append(error_message)
+                    if pipeline_status is not None:
+                        pipeline_status.setdefault("failed_chunk_ids", []).append(chunk_id)
                     logger.exception(error_message)
                     if (
                         pipeline_status is not None

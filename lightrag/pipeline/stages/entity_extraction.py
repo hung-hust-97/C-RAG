@@ -7,7 +7,9 @@ from typing import Any
 
 from lightrag.legal_document.extraction_mode import ExtractionMode
 from lightrag.legal_document.extraction_mode import classify_chunk_extraction_mode
+from lightrag.pipeline.lanes import GRAPH_ACCEPT_PARTIAL_ATTEMPT, is_graph_lane
 from lightrag.pipeline.models import PipelineStageEvent, StageName, StageResult
+from lightrag.utils import logger
 
 from .common import (
     filter_chunks,
@@ -30,8 +32,13 @@ async def extract_chunk_batch(
     *,
     max_async_override: int | None = None,
     debug_sync: bool = False,
+    failed_chunk_ids: list[str] | None = None,
 ) -> tuple[list[Any], Counter[str]]:
-    """Run entity extraction on a chunk dict with the same settings as the pipeline stage."""
+    """Run entity extraction on a chunk dict with the same settings as the pipeline stage.
+
+    With ``failed_chunk_ids``, a failing chunk is added to that list and the other chunks
+    still run; without it, the first failing chunk raises.
+    """
     doc_types = {chunk.get("doc_type", "general") for chunk in chunks.values()}
     doc_type = "legal" if doc_types == {"legal"} else "general"
     mode_counts: Counter[str] = Counter()
@@ -50,24 +57,28 @@ async def extract_chunk_batch(
     if mutated_max_async:
         rag.llm_model_max_async = target_llm_max_async
 
-    mutated_addon_params = (
-        rag.addon_params.get("entity_extraction_skip_failed_chunks") is not False
-    )
-    original_addon_params = dict(rag.addon_params) if mutated_addon_params else None
-    if mutated_addon_params:
-        rag.addon_params["entity_extraction_skip_failed_chunks"] = False
+    # A new dict, not an in-place change: shards running at the same time share this rag, and
+    # _process_extract_entities copies the settings before its first await.
+    original_addon_params = rag.addon_params
+    rag.addon_params = {
+        **original_addon_params,
+        "entity_extraction_skip_failed_chunks": failed_chunk_ids is not None,
+        "entity_extraction_caller_handles_failures": failed_chunk_ids is not None,
+    }
+    pipeline_status: dict[str, Any] = {"latest_message": "", "history_messages": []}
     try:
         extraction_results = await rag._process_extract_entities(
             chunks,
-            pipeline_status={"latest_message": "", "history_messages": []},
+            pipeline_status=pipeline_status,
             pipeline_status_lock=asyncio.Lock(),
             doc_type=doc_type,
         )
     finally:
         if mutated_max_async:
             rag.llm_model_max_async = original_llm_max_async
-        if mutated_addon_params and original_addon_params is not None:
-            rag.addon_params = original_addon_params
+        rag.addon_params = original_addon_params
+    if failed_chunk_ids is not None:
+        failed_chunk_ids.extend(pipeline_status.get("failed_chunk_ids", []))
     return extraction_results, mode_counts
 
 
@@ -84,7 +95,6 @@ async def run_entity_extraction_stage(
     filtered = filter_chunks(chunks, target_chunk_ids)
     if not filtered:
         if rows and target_chunk_ids:
-            from lightrag.utils import logger
             logger.warning(
                 "[Pipeline] Skipping obsolete entity_extraction shard: none of the %d chunk_ids match current artifact %s %s",
                 len(target_chunk_ids),
@@ -98,12 +108,31 @@ async def run_entity_extraction_stage(
         raise ValueError("entity_extraction stage received no chunks")
     chunks = filtered
 
+    failed_chunk_ids: list[str] | None = [] if is_graph_lane(event) else None
     extraction_results, mode_counts = await extract_chunk_batch(
         rag,
         chunks,
         max_async_override=_env_int("PIPELINE_ENTITY_EXTRACTION_MAX_ASYNC", 54),
         debug_sync=bool(event.debug_sync or context.debug_sync),
+        failed_chunk_ids=failed_chunk_ids,
     )
+    if failed_chunk_ids:
+        # The chunks that worked are in the LLM cache, so a retry only calls the LLM for the rest
+        if (
+            len(failed_chunk_ids) == len(chunks)
+            or event.attempt < GRAPH_ACCEPT_PARTIAL_ATTEMPT
+        ):
+            raise RuntimeError(
+                f"Entity extraction failed for {len(failed_chunk_ids)}/{len(chunks)} chunks: "
+                f"{', '.join(failed_chunk_ids[:5])}"
+            )
+        logger.warning(
+            "[Pipeline] Graph kept without %s/%s chunks that keep failing %s chunk_ids=%s",
+            len(failed_chunk_ids),
+            len(chunks),
+            event.log_context(),
+            failed_chunk_ids,
+        )
 
     artifact = await context.artifact_store.write_jsonl(
         run_id=event.run_id,
@@ -115,6 +144,7 @@ async def run_entity_extraction_stage(
             "doc_id": event.doc_id,
             "workspace_id": event.workspace_id,
             "shard_index": event.shard_index,
+            **({"failed_chunk_ids": failed_chunk_ids} if failed_chunk_ids else {}),
         },
     )
     manifest = await context.artifact_store.write_manifest(

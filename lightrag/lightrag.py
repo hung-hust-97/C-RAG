@@ -981,9 +981,13 @@ class LightRAG:
         if init_chunks_vdb:
             storages_to_init.append(("chunks_vdb", self.chunks_vdb))
 
+        # These stages never touch the graph, so a graph database outage must not fail them.
+        if profile_name not in {"extraction", "chunking", "chunk_embedding", "finalize"}:
+            storages_to_init.append(
+                ("chunk_entity_relation_graph", self.chunk_entity_relation_graph)
+            )
         storages_to_init.extend(
             [
-                ("chunk_entity_relation_graph", self.chunk_entity_relation_graph),
                 ("llm_response_cache", self.llm_response_cache),
                 ("doc_status", self.doc_status),
             ]

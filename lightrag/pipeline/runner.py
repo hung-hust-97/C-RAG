@@ -15,7 +15,9 @@ from .coordinator import (
     ClaimStatus,
     PipelineCoordinator,
     WorkspaceGenerationStatus,
+    max_stage_retry_attempts,
 )
+from .lanes import has_separate_lanes, is_graph_lane, is_outage
 from .models import PipelineError, PipelineStageEvent, StageName, StageResult
 
 StageHandler = Callable[
@@ -554,6 +556,8 @@ class StageRunner:
     async def _handle_failure(
         self, event: PipelineStageEvent, exc: BaseException
     ) -> StageRunOutcome:
+        if is_graph_lane(event):
+            return await self._handle_graph_failure(event, exc)
         if isinstance(exc, FileNotFoundError):
             logger.error("[Pipeline] Stage failed (artifact missing) %s: %s", event.log_context(), str(exc))
         else:
@@ -580,6 +584,19 @@ class StageRunner:
                 await self.context.coordinator.fail(event, pipeline_error)
                 return StageRunOutcome(event, "failed", [], str(exc))
         await self.context.coordinator.fail(event, pipeline_error)
+        if (
+            has_separate_lanes(event)
+            and event.stage_name != StageName.FINALIZE
+            and is_outage(exc)
+            and event.attempt < max_stage_retry_attempts(event)
+        ):
+            logger.warning(
+                "[Pipeline] Dependency unavailable, the sweeper will retry %s",
+                event.log_context(),
+            )
+            if self.raise_stage_errors:
+                raise exc
+            return StageRunOutcome(event, "failed", [], str(exc))
         await self._mark_document_failed(event, pipeline_error)
 
         if event.stage_name != StageName.FINALIZE:
@@ -604,6 +621,64 @@ class StageRunner:
         if self.raise_stage_errors:
             raise exc
         return StageRunOutcome(event, "failed", [], str(exc))
+
+    async def _handle_graph_failure(
+        self, event: PipelineStageEvent, exc: BaseException
+    ) -> StageRunOutcome:
+        """Record a graph lane failure for the sweeper to retry; the document is left alone."""
+        if await self._graph_source_gone(event):
+            await self.context.coordinator.complete(event, [])
+            logger.info(
+                "[Pipeline] Graph lane stopped, its document or chunks were deleted %s",
+                event.log_context(),
+            )
+            return StageRunOutcome(event, "already_completed", [], "graph source deleted")
+
+        logger.error(
+            "[Pipeline] Graph stage failed, document status unchanged%s %s",
+            " (no attempts left, see scripts/graph_failures.py)"
+            if event.attempt >= max_stage_retry_attempts(event)
+            else "",
+            event.log_context(),
+            exc_info=exc,
+        )
+        await self.context.coordinator.fail(
+            event,
+            PipelineError(
+                message=str(exc),
+                stage=event.stage_name,
+                error_type=type(exc).__name__,
+                traceback="".join(traceback.format_exception(exc)),
+            ),
+        )
+        if self.raise_stage_errors:
+            raise exc
+        return StageRunOutcome(event, "failed", [], str(exc))
+
+    async def _graph_source_gone(self, event: PipelineStageEvent) -> bool:
+        """True when the document was deleted, or a newer run replaced the chunks of this shard."""
+        try:
+            rag = await self.context.get_rag_for_event(
+                event, profile=StageName.FINALIZE.value
+            )
+            if await rag.doc_status.get_by_id(event.doc_id) is None:
+                return True
+            chunk_ids = event.metadata.get("chunk_ids")
+            if event.stage_name != StageName.ENTITY_EXTRACTION or not chunk_ids:
+                return False
+            row = await rag.text_chunks.db.query(
+                "SELECT 1 AS found FROM tbl_lightrag_document_chunk "
+                "WHERE id = ANY($1::uuid[]) LIMIT 1",
+                [[chunk_id.removeprefix("chunk-") for chunk_id in chunk_ids]],
+            )
+            return not row
+        except Exception:
+            logger.warning(
+                "[Pipeline] Could not check the source of a graph stage %s",
+                event.log_context(),
+                exc_info=True,
+            )
+            return False
 
     async def _mark_document_failed(
         self, event: PipelineStageEvent, error: PipelineError
@@ -668,6 +743,9 @@ class StageRunner:
     async def _document_already_terminal(self, event: PipelineStageEvent) -> bool:
         if event.stage_name == StageName.FINALIZE or not event.doc_id:
             return False
+        if is_graph_lane(event):
+            # The document is normally PROCESSED by now: only a deleted source stops the graph
+            return await self._graph_source_gone(event)
         # A deliberate re-chunk of a processed document (scripts/rechunk_legal_documents.py, or a
         # document KMS dispatches again) runs under a fresh run_id; chunking resets doc status, so
         # only that stage and the re-extraction feeding it need this.

@@ -12,6 +12,7 @@ from uuid import uuid4
 
 from lightrag.utils import logger
 
+from .lanes import graph_max_attempts, is_graph_lane
 from .models import ArtifactRef, PipelineError, PipelineStageEvent, StageName, utc_now_iso
 
 MAX_STAGE_RETRY_ATTEMPTS_DEFAULT = 3
@@ -30,7 +31,9 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
-def max_stage_retry_attempts() -> int:
+def max_stage_retry_attempts(event: PipelineStageEvent | None = None) -> int:
+    if event is not None and is_graph_lane(event):
+        return graph_max_attempts()
     max_attempts = _env_int(
         "PIPELINE_MAX_STAGE_RETRY_ATTEMPTS", MAX_STAGE_RETRY_ATTEMPTS_DEFAULT
     )
@@ -926,7 +929,7 @@ class InMemoryPipelineCoordinator(PipelineCoordinator):
 
     async def claim(self, event: PipelineStageEvent) -> ClaimResult:
         key = _stage_key(event.run_id, event.stage_name, event.shard_index)
-        max_attempts = max_stage_retry_attempts()
+        max_attempts = max_stage_retry_attempts(event)
         async with self._lock:
             locked_generation_id = self._write_locks.get(event.workspace_id)
             if locked_generation_id is not None:
@@ -1342,7 +1345,13 @@ class InMemoryPipelineCoordinator(PipelineCoordinator):
                 if not rows:
                     return False
                 shard_count = max(int(row.get("shard_count", 1)) for row in rows)
-                done_count = sum(1 for row in rows if row.get("status") == "done")
+                # A shard outside the range is not part of the stage (lanes.GRAPH_WRAP_UP_SHARD)
+                done_count = sum(
+                    1
+                    for row in rows
+                    if row.get("status") == "done"
+                    and int(row.get("shard_index", 0)) < shard_count
+                )
                 if done_count < shard_count:
                     return False
             return True
@@ -2622,7 +2631,7 @@ class PostgresPipelineCoordinator(PipelineCoordinator):
                         # A run that keeps going stale is usually killed mid-stage
                         # (e.g. OOM). Reclaiming it forever crash-loops the worker.
                         recorded_attempt = int(row["attempt"])
-                        max_attempts = max_stage_retry_attempts()
+                        max_attempts = max_stage_retry_attempts(event)
                         if recorded_attempt >= max_attempts:
                             message = (
                                 f"stale running stage abandoned after attempt={recorded_attempt} "
@@ -2667,7 +2676,7 @@ class PostgresPipelineCoordinator(PipelineCoordinator):
                         )
                     if status == "failed":
                         recorded_attempt = int(row["attempt"])
-                        max_attempts = max_stage_retry_attempts()
+                        max_attempts = max_stage_retry_attempts(event)
                         if recorded_attempt >= max_attempts:
                             return ClaimResult(
                                 ClaimStatus.FAILED_ATTEMPT_RECORDED,
@@ -3337,9 +3346,10 @@ class PostgresPipelineCoordinator(PipelineCoordinator):
         await self._ensure_schema()
         db = await self._db()
         for stage in stages:
+            # A shard outside the range is not part of the stage (lanes.GRAPH_WRAP_UP_SHARD)
             row = await db.query(
                 f"""
-                SELECT COUNT(*) FILTER (WHERE status='done') AS done_count,
+                SELECT COUNT(*) FILTER (WHERE status='done' AND shard_index < shard_count) AS done_count,
                        COALESCE(MAX(shard_count), 0) AS shard_count
                 FROM {self.table_name}
                 WHERE run_id=$1 AND stage=$2

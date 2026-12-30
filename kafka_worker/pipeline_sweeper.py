@@ -29,6 +29,11 @@ from lightrag.pipeline.coordinator import (
     create_coordinator_from_env,
     max_stage_retry_attempts,
 )
+from lightrag.pipeline.lanes import (
+    GRAPH_LANE_SQL,
+    SEPARATE_LANES_SQL,
+    graph_max_attempts,
+)
 from lightrag.pipeline.models import PipelineStageEvent, StageName, utc_now_iso
 from lightrag.pipeline.partitioning import create_partition_allocator_from_env
 
@@ -558,7 +563,11 @@ async def _mark_failed_requeued_rows(
 async def sweep_failed_stage_records(
     table_name: str = "lightrag_pipeline_stage_runs",
 ) -> int:
-    """Requeue failed stage records across all stages that still have retry budget."""
+    """Requeue failed stage records across all stages that still have retry budget.
+
+    A document with separate lanes (lightrag.pipeline.lanes) waits twice as long after each
+    attempt, up to 6 hours, and its graph stages have their own attempt limit.
+    """
     max_attempts = max_stage_retry_attempts()
     retry_cooldown_seconds = int(
         os.getenv("PIPELINE_FAILED_RETRY_COOLDOWN_SECONDS", "300")
@@ -596,8 +605,16 @@ async def sweep_failed_stage_records(
                EXTRACT(EPOCH FROM (NOW() - COALESCE(updated_at, started_at, NOW()))) AS age_seconds
         FROM {table_name}
         WHERE status = 'failed'
-          AND attempt < $1::int
-          AND EXTRACT(EPOCH FROM (NOW() - COALESCE(updated_at, started_at, NOW()))) > $2::double precision
+          AND attempt < CASE WHEN {GRAPH_LANE_SQL} THEN $4::int ELSE $1::int END
+          AND EXTRACT(EPOCH FROM (NOW() - COALESCE(updated_at, started_at, NOW()))) >
+              CASE
+                  WHEN {SEPARATE_LANES_SQL}
+                  THEN LEAST(
+                      $2::double precision * POWER(2, LEAST(GREATEST(attempt - 1, 0), 20)),
+                      GREATEST($2::double precision, 21600)
+                  )
+                  ELSE $2::double precision
+              END
           AND NOT (
               stage != 'extraction'
               AND (
@@ -610,7 +627,7 @@ async def sweep_failed_stage_records(
         ORDER BY COALESCE(updated_at, started_at, NOW()) ASC
         LIMIT $3::int
         """,
-        [max_attempts, retry_cooldown_seconds, batch_size],
+        [max_attempts, retry_cooldown_seconds, batch_size, graph_max_attempts()],
         multirows=True,
     )
 

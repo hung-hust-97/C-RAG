@@ -19,6 +19,11 @@ from kafka_worker.models import KmsEvent
 from kafka_worker.partitioned_publish import publish_pipeline_event
 
 from lightrag.legal_document.stale_kg import prune_detached_legal_chunk_kg
+from lightrag.pipeline.lanes import (
+    graph_wrap_up_event,
+    has_separate_lanes,
+    is_graph_wrap_up,
+)
 from lightrag.pipeline.legal_db_sync import mirror_legal_document
 
 from .common import get_rag_for_event
@@ -435,49 +440,10 @@ def _build_success_result(event: PipelineStageEvent, chunks_count: int) -> Stage
     )
 
 
-async def run_finalize_stage(event: PipelineStageEvent, context: Any) -> StageResult:
-    doc_type = _detect_doc_type(event)
-    error_info = event.metadata.get("error")
-
-    legal_document_id = _safe_int(str(event.doc_id).removeprefix("legal-"))
-    if (
-        doc_type == "legal"
-        and legal_document_id is not None
-        and not error_info
-        and event.generation_id is None
-        and str(getattr(event, "status", "")).upper() != "DUPLICATED"
-    ):
-        # Before KMS hears PROCESSED, so the chunks are there when it starts answering from them
-        await mirror_legal_document(legal_document_id)
-
-    await _publish_finalize_events(
-        event=event,
-        context=context,
-        doc_type=doc_type,
-        error_info=error_info,
-    )
-
-    if error_info:
-        try:
-            from lightrag.pipeline.models import StageName
-            rag = await get_rag_for_event(
-                context, event, profile=StageName.FINALIZE.value
-            )
-            await rag.doc_status.upsert(
-                {
-                    event.doc_id: {
-                        "status": DocStatus.FAILED,
-                        "error_msg": error_info.get("message", "Pipeline failed"),
-                        "error_stage": error_info.get("stage", "unknown"),
-                        "updated_at": datetime.now(timezone.utc).isoformat(),
-                    }
-                }
-            )
-        except Exception as exc:
-            logger.warning("[Pipeline] Finalize failed to update doc_status: %s", exc)
-        return _build_failed_result(event, error_info)
-
-    if doc_type == "general" and getattr(context, "artifact_store", None):
+async def _delete_orphaned_stale_entities_safely(
+    event: PipelineStageEvent, context: Any
+) -> None:
+    if getattr(context, "artifact_store", None):
         try:
             await _delete_orphaned_stale_entities(event, context)
         except Exception as exc:
@@ -487,18 +453,9 @@ async def run_finalize_stage(event: PipelineStageEvent, context: Any) -> StageRe
                 event.doc_id,
                 exc,
             )
-    if doc_type == "legal" and getattr(context, "artifact_store", None):
-        try:
-            await _prune_detached_legal_chunk_kg(event, context)
-        except Exception as exc:
-            logger.warning(
-                "[Pipeline] Failed to prune the graph of detached legal chunks for "
-                "run_id=%s doc_id=%s: %s",
-                event.run_id,
-                event.doc_id,
-                exc,
-            )
 
+
+async def _cleanup_artifacts(event: PipelineStageEvent, context: Any) -> None:
     if getattr(context, "artifact_store", None):
         cleanup_enabled = os.getenv("PIPELINE_CLEANUP_ARTIFACTS_ON_FINALIZE", "true").lower() in {
             "1",
@@ -525,6 +482,104 @@ async def run_finalize_stage(event: PipelineStageEvent, context: Any) -> StageRe
                     event.doc_id,
                     exc,
                 )
+
+
+async def _run_graph_wrap_up(event: PipelineStageEvent, context: Any) -> StageResult:
+    """End the graph lane: both lanes are done, only leftovers are handled here."""
+    await _delete_orphaned_stale_entities_safely(event, context)
+
+    extractions = await context.coordinator.get_stage_outputs(
+        event.run_id, StageName.ENTITY_EXTRACTION
+    )
+    if not any(artifact.metadata.get("failed_chunk_ids") for artifact in extractions):
+        # Otherwise scripts/graph_failures.py needs them to run the missing chunks again
+        await _cleanup_artifacts(event, context)
+
+    rag = await get_rag_for_event(context, event, profile=StageName.FINALIZE.value)
+    status_doc = await rag.doc_status.get_by_id(event.doc_id)
+    status = _status_get(status_doc, "status")
+    if str(getattr(status, "value", status)).upper() == DocStatus.PROCESSED.value.upper():
+        # Sent again so KMS drops the answers it cached without this graph. If KMS has not
+        # handled the first PROCESSED yet, that one drops them.
+        await _publish_finalize_events(
+            event=event, context=context, doc_type="general", error_info=None
+        )
+    return StageResult(message=f"graph lane finished doc_id={event.doc_id}")
+
+
+async def run_finalize_stage(event: PipelineStageEvent, context: Any) -> StageResult:
+    if is_graph_wrap_up(event):
+        return await _run_graph_wrap_up(event, context)
+
+    doc_type = _detect_doc_type(event)
+    error_info = event.metadata.get("error")
+
+    legal_document_id = _safe_int(str(event.doc_id).removeprefix("legal-"))
+    if (
+        doc_type == "legal"
+        and legal_document_id is not None
+        and not error_info
+        and event.generation_id is None
+        and str(getattr(event, "status", "")).upper() != "DUPLICATED"
+    ):
+        # Before KMS hears PROCESSED, so the chunks are there when it starts answering from them
+        await mirror_legal_document(legal_document_id)
+
+    await _publish_finalize_events(
+        event=event,
+        context=context,
+        doc_type=doc_type,
+        error_info=error_info,
+    )
+
+    if error_info:
+        try:
+            rag = await get_rag_for_event(
+                context, event, profile=StageName.FINALIZE.value
+            )
+            await rag.doc_status.upsert(
+                {
+                    event.doc_id: {
+                        "status": DocStatus.FAILED,
+                        "error_msg": error_info.get("message", "Pipeline failed"),
+                        "error_stage": error_info.get("stage", "unknown"),
+                        "updated_at": datetime.now(timezone.utc).isoformat(),
+                    }
+                }
+            )
+        except Exception as exc:
+            logger.warning("[Pipeline] Finalize failed to update doc_status: %s", exc)
+        return _build_failed_result(event, error_info)
+
+    if (
+        has_separate_lanes(event)
+        and str(getattr(event, "status", "")).upper() != "DUPLICATED"
+    ):
+        # The graph lane still reads the artifacts, so its wrap-up cleans them. kg_embedding
+        # starts the wrap-up, unless it finished before the chunks were embedded.
+        graph_done = await context.coordinator.are_stages_complete(
+            event.run_id, [StageName.KG_EMBEDDING]
+        )
+        result = _build_success_result(event, await _get_chunks_count(event, context))
+        if graph_done:
+            result.next_events = [graph_wrap_up_event(event)]
+        return result
+
+    if doc_type == "general":
+        await _delete_orphaned_stale_entities_safely(event, context)
+    if doc_type == "legal" and getattr(context, "artifact_store", None):
+        try:
+            await _prune_detached_legal_chunk_kg(event, context)
+        except Exception as exc:
+            logger.warning(
+                "[Pipeline] Failed to prune the graph of detached legal chunks for "
+                "run_id=%s doc_id=%s: %s",
+                event.run_id,
+                event.doc_id,
+                exc,
+            )
+
+    await _cleanup_artifacts(event, context)
 
     chunks_count = await _get_chunks_count(event, context)
 

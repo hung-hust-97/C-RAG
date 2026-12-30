@@ -5,6 +5,7 @@ import os
 import time
 from typing import Any
 
+from lightrag.pipeline.lanes import graph_wrap_up_event, has_separate_lanes
 from lightrag.pipeline.models import PipelineStageEvent, StageName, StageResult
 from lightrag.utils import logger
 
@@ -113,6 +114,8 @@ async def run_kg_embedding_stage(event: PipelineStageEvent, context: Any) -> Sta
     finalize_event = (
         None
         if is_kg_rebuild
+        else graph_wrap_up_event(event)
+        if has_separate_lanes(event)
         else event.next_event(
             StageName.FINALIZE,
             metadata={

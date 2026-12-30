@@ -815,7 +815,9 @@ class _IdleSleepController:
 
 def _create_idle_controller(stage: StageName, max_poll_interval_ms: int) -> _IdleSleepController:
     sleep_after = float(os.getenv("PIPELINE_IDLE_SLEEP_AFTER_SECONDS", "60"))
-    sleep_interval = float(os.getenv("PIPELINE_IDLE_SLEEP_SECONDS", "10"))
+    # No sleep by default: the long poll already waits without load and returns as soon as a
+    # record arrives, while a sleep delays the first document at every stage.
+    sleep_interval = float(os.getenv("PIPELINE_IDLE_SLEEP_SECONDS", "0"))
     idle_poll_ms = int(os.getenv("PIPELINE_IDLE_POLL_TIMEOUT_MS", "10000"))
     # Keep poll + sleep safely below max_poll_interval_ms to avoid consumer rebalance
     safe_cap_ms = max(1000, max_poll_interval_ms // 4)

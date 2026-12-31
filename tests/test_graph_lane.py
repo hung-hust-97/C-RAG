@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from lightrag.kg.postgres_impl import UnknownWorkspaceError
 from lightrag.lightrag import LightRAG, StoragesStatus
 from lightrag.pipeline.artifacts import LocalPipelineArtifactStore
 from lightrag.pipeline.coordinator import InMemoryPipelineCoordinator
@@ -394,3 +395,28 @@ async def test_extract_entities_reports_the_failed_chunks(monkeypatch):
     )
     assert status["failed_chunk_ids"] == [CHUNKS[1]]
     assert [set(nodes) for nodes, _edges in results if nodes] == [{"An"}]
+
+
+@pytest.mark.asyncio
+async def test_deleted_workspace_stops_the_graph_quietly(world):
+    async def workspace_gone(*_args, **_kwargs):
+        raise UnknownWorkspaceError("Workspace ws not found in the configured databases")
+
+    await world.start(StageName.CHUNK_EMBEDDING)
+    world.runner.context.rag_factory = workspace_gone
+    await world.start(StageName.ENTITY_EXTRACTION)
+
+    assert not world.failed_events
+    assert await world.coordinator.are_stages_complete(DOC, [StageName.ENTITY_EXTRACTION])
+
+
+@pytest.mark.asyncio
+async def test_a_database_error_is_not_a_deleted_workspace(world):
+    async def database_down(*_args, **_kwargs):
+        raise ConnectionError("connection refused")
+
+    await world.start(StageName.CHUNK_EMBEDDING)
+    world.runner.context.rag_factory = database_down
+    await world.start(StageName.ENTITY_EXTRACTION)
+
+    assert (StageName.ENTITY_EXTRACTION, 0) in world.failed_events

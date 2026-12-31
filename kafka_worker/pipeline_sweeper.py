@@ -664,7 +664,7 @@ async def sweep_failed_stage_records(
 
 
 async def sweep_orphaned_documents(table_name: str = "lightrag_pipeline_stage_runs") -> int:
-    """Find documents that have all extraction shards done/failed but no completed kg_merge record.
+    """Find documents that have all extraction shards done but whose kg_merge event was lost.
     
     This handles the case where entity_extraction shards all completed but the
     join event for kg_merge was never published or processed (e.g., due to worker crash,
@@ -682,7 +682,8 @@ async def sweep_orphaned_documents(table_name: str = "lightrag_pipeline_stage_ru
     # Find run_ids where:
     # 1. entity_extraction shards exist
     # 2. All entity_extraction shards are completed successfully (done)
-    # 3. No running/done kg_merge record exists, and no recent pending record exists
+    # 3. No running/done/failed kg_merge record exists, and no recent pending record exists.
+    #    A failed record is retried by sweep_failed_stage_records, which limits the attempts.
     rows = await db.query(
         f"""
         WITH ee_summary AS (
@@ -712,7 +713,7 @@ async def sweep_orphaned_documents(table_name: str = "lightrag_pipeline_stage_ru
               WHERE km.run_id = ee.run_id
                 AND km.stage = 'kg_merge'
                 AND (
-                    km.status IN ('running', 'done')
+                    km.status IN ('running', 'done', 'failed')
                     OR (km.status = 'pending' AND EXTRACT(EPOCH FROM (NOW() - COALESCE(km.updated_at, km.started_at, NOW()))) < $2::double precision)
                 )
           )
@@ -861,7 +862,8 @@ async def sweep_orphaned_kg_embedding_documents(
 
     # Find run_ids where:
     # 1. kg_merge is done and has non-empty artifacts_json
-    # 2. No active (running/done) kg_embedding record exists, and no recent pending record exists
+    # 2. No running/done/failed kg_embedding record exists, and no recent pending record exists.
+    #    A failed record is retried by sweep_failed_stage_records, which limits the attempts.
     rows = await db.query(
         f"""
         SELECT km.run_id, km.workspace_id, km.doc_id, km.artifacts_json,
@@ -879,7 +881,7 @@ async def sweep_orphaned_kg_embedding_documents(
               WHERE ke.run_id = km.run_id
                 AND ke.stage = 'kg_embedding'
                 AND (
-                    ke.status IN ('running', 'done')
+                    ke.status IN ('running', 'done', 'failed')
                     OR (ke.status = 'pending' AND EXTRACT(EPOCH FROM (NOW() - COALESCE(ke.updated_at, ke.started_at, NOW()))) < $2::double precision)
                 )
           )

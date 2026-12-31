@@ -656,7 +656,9 @@ class StageRunner:
         return StageRunOutcome(event, "failed", [], str(exc))
 
     async def _graph_source_gone(self, event: PipelineStageEvent) -> bool:
-        """True when the document was deleted, or a newer run replaced the chunks of this shard."""
+        """True when the document or its workspace was deleted, or a newer run replaced the chunks."""
+        from lightrag.kg.postgres_impl import UnknownWorkspaceError
+
         try:
             rag = await self.context.get_rag_for_event(
                 event, profile=StageName.FINALIZE.value
@@ -672,6 +674,8 @@ class StageRunner:
                 [[chunk_id.removeprefix("chunk-") for chunk_id in chunk_ids]],
             )
             return not row
+        except UnknownWorkspaceError:
+            return True
         except Exception:
             logger.warning(
                 "[Pipeline] Could not check the source of a graph stage %s",

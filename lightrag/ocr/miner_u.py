@@ -345,7 +345,7 @@ class MinerUOCRExtractor:
         tier: Optional[str] = "standard",
         ocr_mode: Optional[str] = None,
         api_key: Optional[str] = None,
-        poll_interval: float = 2.0,
+        poll_interval: float = 0.5,
         page_range: str = "",
         output_formats: Optional[list[str]] = None,
         # Deprecated v3.x kwargs accepted for caller compatibility (never sent on wire):

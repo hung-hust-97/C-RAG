@@ -32,6 +32,10 @@ from lightrag.utils import logger
 from lightrag.utils_convert import convert_document
 from lightrag.utils_pdf import iter_pdf_grayscale_batches
 
+_OCR_PAGES_PER_BATCH = 10
+# The OCR server runs two jobs at once (one per GPU); more would only queue there.
+_OCR_PARALLEL_BATCHES = 2
+
 
 def _create_markdown_content(content: str, title: str, add_title: bool) -> str:
     """Tạo nội dung Markdown với Frontmatter."""
@@ -400,7 +404,7 @@ async def _extract_pdf_content(file_bytes: bytes, pdf_name: str) -> str:
             ocr_content = await _extract_pdf_content_by_batches(
                 file_bytes,
                 pdf_name,
-                pages_per_batch=5,
+                pages_per_batch=_OCR_PAGES_PER_BATCH,
                 dpi=200,
                 jpeg_quality=75,
                 max_page_width_px=1400,
@@ -424,7 +428,7 @@ async def _extract_pdf_content(file_bytes: bytes, pdf_name: str) -> str:
     return await _extract_pdf_content_by_batches(
         file_bytes,
         pdf_name,
-        pages_per_batch=5,
+        pages_per_batch=_OCR_PAGES_PER_BATCH,
         dpi=200,
         jpeg_quality=75,
         max_page_width_px=1400,
@@ -435,44 +439,54 @@ async def _extract_pdf_content_by_batches(
     file_bytes: bytes,
     pdf_name: str,
     *,
-    pages_per_batch: int = 5,
+    pages_per_batch: int = _OCR_PAGES_PER_BATCH,
     dpi: int = 130,
     jpeg_quality: int = 30,
     max_page_width_px: int = 1400,
 ) -> str:
     """
     Chuyển toàn bộ PDF sang grayscale, chia batch nhỏ,
-    OCR từng batch rồi nối markdown lại.
+    OCR song song tối đa _OCR_PARALLEL_BATCHES batch rồi nối markdown lại theo thứ tự trang.
     """
-    contents: list[str] = []
-
-    for batch in iter_pdf_grayscale_batches(
+    contents: dict[int, str] = {}
+    batches = iter_pdf_grayscale_batches(
         file_bytes,
         source_filename=pdf_name,
         pages_per_batch=pages_per_batch,
         dpi=dpi,
         jpeg_quality=jpeg_quality,
         max_page_width_px=max_page_width_px,
-    ):
-        logger.info(
-            "[Extract Stage] OCR PDF batch: "
-            f"file={batch.filename}, pages={batch.start_page}-{batch.end_page}, "
-            f"size={len(batch.content)} bytes"
-        )
+    )
 
-        batch_content, _ = await extract_content(
-            batch.content,
-            batch.filename,
-        )
+    async def ocr_batches() -> None:
+        # Workers share one iterator, so a batch is rendered only when a worker is free.
+        for batch in batches:
+            logger.info(
+                "[Extract Stage] OCR PDF batch: "
+                f"file={batch.filename}, pages={batch.start_page}-{batch.end_page}, "
+                f"size={len(batch.content)} bytes"
+            )
 
-        if batch_content and batch_content.strip():
-            contents.append(
-                "\n\n".join(
+            batch_content, _ = await extract_content(
+                batch.content,
+                batch.filename,
+            )
+
+            if batch_content and batch_content.strip():
+                contents[batch.index] = "\n\n".join(
                     [
                         f"<!-- OCR batch {batch.index}, pages {batch.start_page}-{batch.end_page} -->",
                         batch_content.strip(),
                     ]
                 )
-            )
 
-    return "\n\n".join(contents).strip()
+    workers = [asyncio.create_task(ocr_batches()) for _ in range(_OCR_PARALLEL_BATCHES)]
+    try:
+        await asyncio.gather(*workers)
+    finally:
+        # After a failure, stop the other batch before the file is reported or retried.
+        for worker in workers:
+            worker.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
+
+    return "\n\n".join(contents[index] for index in sorted(contents)).strip()

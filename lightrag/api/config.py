@@ -150,12 +150,12 @@ def _validate_ocr_config(args: argparse.Namespace) -> None:
     else:
         args.mineru_ocr_mode = mineru_ocr_mode
 
-    if getattr(args, "mineru_poll_interval", 2.0) <= 0:
+    if getattr(args, "mineru_poll_interval", 0.5) <= 0:
         logging.warning(
             f"Invalid MINERU_POLL_INTERVAL value '{args.mineru_poll_interval}'. "
-            "Defaulting to 2.0 seconds."
+            "Defaulting to 0.5 seconds."
         )
-        args.mineru_poll_interval = 2.0
+        args.mineru_poll_interval = 0.5
 
     # Validate timeout is positive integer
     if args.deepseek_ocr_timeout <= 0:
@@ -565,7 +565,7 @@ def parse_args() -> argparse.Namespace:
     args.mineru_ocr_mode = get_env_value(
         "MINERU_OCR_MODE", args.mineru_parse_method
     )
-    args.mineru_poll_interval = get_env_value("MINERU_POLL_INTERVAL", 2.0, float)
+    args.mineru_poll_interval = get_env_value("MINERU_POLL_INTERVAL", 0.5, float)
     args.mineru_backend = get_env_value("MINERU_BACKEND", "vlm-auto-engine")
     args.mineru_lang_list = get_env_value("MINERU_LANG_LIST", "en,vn")
     args.mineru_return_middle_json = get_env_value(

@@ -40,7 +40,7 @@ class OCRConfig:
     mineru_api_key: Optional[str] = None
     mineru_tier: str = "standard"
     mineru_ocr_mode: str = "auto"
-    mineru_poll_interval: float = 2.0
+    mineru_poll_interval: float = 0.5
     # Legacy v3.x attributes retained for backward compatibility
     mineru_backend: str = "vlm-auto-engine"
     mineru_lang_list: str = "en,vn"
@@ -100,7 +100,7 @@ class OCRConfig:
 
         mineru_poll_interval = get_env_value(
             "MINERU_POLL_INTERVAL",
-            getattr(global_args, "mineru_poll_interval", 2.0),
+            getattr(global_args, "mineru_poll_interval", 0.5),
             float,
         )
         mineru_backend = get_env_value("MINERU_BACKEND", "vlm-auto-engine")

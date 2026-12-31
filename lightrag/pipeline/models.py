@@ -66,6 +66,8 @@ class PipelineStageEvent(BaseModel):
     fast_path: bool = False
     debug_sync: bool = False
     created_at: str = Field(default_factory=utc_now_iso)
+    # When the run's first event was created. None on that first event itself.
+    run_started_at: str | None = None
 
     @property
     def stage_name(self) -> StageName:
@@ -117,6 +119,7 @@ class PipelineStageEvent(BaseModel):
             metadata=merged_metadata,
             fast_path=self.fast_path,
             debug_sync=self.debug_sync,
+            run_started_at=self.run_started_at or self.created_at,
         )
 
 

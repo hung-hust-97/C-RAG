@@ -78,6 +78,11 @@ class ClaimStatus(str, Enum):
     ALREADY_RUNNING = "already_running"
     FAILED_ATTEMPT_RECORDED = "failed_attempt_recorded"
     WORKSPACE_WRITE_LOCKED = "workspace_write_locked"
+    SUPERSEDED = "superseded"
+
+
+def run_started_at_sql(event_json: str) -> str:
+    return f"COALESCE({event_json}->>'run_started_at', {event_json}->>'created_at')"
 
 
 @dataclass(frozen=True)
@@ -1259,6 +1264,7 @@ class InMemoryPipelineCoordinator(PipelineCoordinator):
                     "attempt": max(attempt + 1, event.attempt + 1),
                     "status": "pending",
                     "created_at": utc_now_iso(),
+                    "run_started_at": event.run_started_at or event.created_at,
                 }
             )
             metadata = dict(payload.get("metadata") or {})
@@ -2712,7 +2718,9 @@ class PostgresPipelineCoordinator(PipelineCoordinator):
 
                 if not await self._mark_generation_manifest_running(conn, event):
                     return ClaimResult(ClaimStatus.WORKSPACE_WRITE_LOCKED)
-                await conn.execute(
+                # Runs of one document share its stage rows. A late retry of an older run must
+                # not take a row from a newer run: that run would then never finalize.
+                claimed = await conn.fetchval(
                     f"""
                     INSERT INTO {self.table_name} AS current
                         (run_id, stage, shard_index, shard_count, workspace_id, doc_id,
@@ -2728,6 +2736,12 @@ class PostgresPipelineCoordinator(PipelineCoordinator):
                         event_json = EXCLUDED.event_json,
                         started_at = NOW(),
                         updated_at = NOW()
+                    WHERE COALESCE(
+                        {run_started_at_sql("current.event_json")}::timestamptz
+                            <= {run_started_at_sql("EXCLUDED.event_json")}::timestamptz,
+                        TRUE
+                    )
+                    RETURNING TRUE
                     """,
                     event.run_id,
                     event.stage_name.value,
@@ -2738,6 +2752,8 @@ class PostgresPipelineCoordinator(PipelineCoordinator):
                     event.attempt,
                     json.dumps(event.model_dump(mode="json"), ensure_ascii=False),
                 )
+                if not claimed:
+                    return ClaimResult(ClaimStatus.SUPERSEDED)
                 return ClaimResult(ClaimStatus.ACQUIRED)
 
     async def _mark_generation_manifest_running(
@@ -3246,6 +3262,7 @@ class PostgresPipelineCoordinator(PipelineCoordinator):
                         ),
                         "status": "pending",
                         "created_at": utc_now_iso(),
+                        "run_started_at": original_event.run_started_at or original_event.created_at,
                     }
                 )
                 metadata = dict(payload.get("metadata") or {})

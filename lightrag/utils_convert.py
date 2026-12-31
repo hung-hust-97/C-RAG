@@ -8,6 +8,16 @@ _MD_BOLD_RE = re.compile(r"\*\*(.+?)\*\*")
 # Inline tags the OCR emits on purpose (table cell line breaks, highlights, footnotes).
 _KEPT_INLINE_TAG_RE = re.compile(r"&lt;(/?(?:br|mark|sup|sub|b|i|u))\s*/?&gt;", re.IGNORECASE)
 
+_TABLE_RE = re.compile(r"<table\b.*?</table>", re.IGNORECASE | re.DOTALL)
+_ESCAPED_TABLE_TAG_RE = re.compile(
+    r"&lt;(/?(?:table|thead|tbody|tfoot|tr|td|th))\b(.*?)&gt;", re.IGNORECASE
+)
+# Page-batch markers written by the OCR step, and wrappers it puts around
+# footnotes and seals; only the text inside the wrappers matters.
+_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+_WRAPPER_TAG_RE = re.compile(r"</?(?:small|span|details|summary)\b[^>]*>", re.IGNORECASE)
+_CELL_SPAN_RE = re.compile(r"\b(?:row|col)span=[\"']?\d+[\"']?", re.IGNORECASE)
+
 
 def _inline_markdown_to_html(text):
     """Escape OCR text (a stray "<" would swallow the following markup), keep its
@@ -95,6 +105,19 @@ class BodyBlockNode(Node):
         return f'<p style="text-align: justify; text-indent: 1.27cm; margin-bottom: 6pt;">{text}</p>'
 
 
+class TableNode(Node):
+    """A table the OCR returned as HTML: its structure is kept, the cell text is escaped."""
+
+    def __init__(self, text):
+        self.text = text
+
+    def to_html(self):
+        return _ESCAPED_TABLE_TAG_RE.sub(
+            lambda tag: f"<{' '.join([tag[1], *_CELL_SPAN_RE.findall(tag[2])])}>",
+            _inline_markdown_to_html(self.text),
+        )
+
+
 class SignatureNode(Node):
     def __init__(self):
         self.noi_nhan = []
@@ -128,12 +151,20 @@ class DocumentBuilder:
         self.current_signature = None
 
     def parse(self, md_text):
+        md_text = _TABLE_RE.sub(lambda table: "\n" + " ".join(table[0].split()) + "\n", md_text)
         lines = [line.strip() for line in md_text.split("\n") if line.strip()]
 
         for line in lines:
             lower_line = line.lower()
             # OCR output wraps lines in markdown markers ("##### **Số: ...**"); match on the bare text.
             key = lower_line.strip("#*_> ")
+
+            if _TABLE_RE.fullmatch(line):
+                self._close_open_blocks()
+                self._commit_header()
+                self.state = "BODY"
+                self.nodes.append(TableNode(line))
+                continue
 
             # State Transitions
             if line.startswith("---") or (
@@ -259,6 +290,7 @@ class DocumentBuilder:
 def convert_document(md_text):
     # OCR output can carry lone UTF-16 surrogates, which cannot be written as UTF-8.
     md_text = md_text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+    md_text = _WRAPPER_TAG_RE.sub("", _COMMENT_RE.sub("", md_text))
     builder = DocumentBuilder()
     builder.parse(md_text)
     html_output = builder.render()

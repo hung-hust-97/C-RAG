@@ -549,6 +549,7 @@ async def _handle_message(
         "already_running",
         "failed",
         "failed_attempt_recorded",
+        "superseded",
     }
 
 

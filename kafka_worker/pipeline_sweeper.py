@@ -28,6 +28,7 @@ from kafka_worker.pipeline_main import (
 from lightrag.pipeline.coordinator import (
     create_coordinator_from_env,
     max_stage_retry_attempts,
+    run_started_at_sql,
 )
 from lightrag.pipeline.lanes import (
     GRAPH_LANE_SQL,
@@ -165,6 +166,7 @@ def _event_from_stale_row(row: dict[str, Any]) -> PipelineStageEvent:
             "attempt": next_attempt,
             "status": "pending",
             "created_at": utc_now_iso(),
+            "run_started_at": event.run_started_at or event.created_at,
         }
     )
     return PipelineStageEvent.model_validate(payload)
@@ -193,6 +195,7 @@ def _event_from_paused_row(row: dict[str, Any]) -> PipelineStageEvent:
             "attempt": int(row.get("attempt") or event.attempt or 1),
             "status": "pending",
             "created_at": utc_now_iso(),
+            "run_started_at": event.run_started_at or event.created_at,
         }
     )
     return PipelineStageEvent.model_validate(payload)
@@ -696,6 +699,7 @@ async def sweep_orphaned_documents(table_name: str = "lightrag_pipeline_stage_ru
                    MAX(event_json->'metadata'->>'legal_document_id') as legal_doc_id,
                    MAX(event_json->'metadata'->>'document_name') as document_name,
                    MAX(event_json->'metadata'->>'file_path') as file_path,
+                   MIN({run_started_at_sql("event_json")}) as run_started_at,
                    COUNT(*) as total_shards,
                    COUNT(*) FILTER (WHERE status = 'done') as done_shards,
                    MIN(updated_at) as oldest_update
@@ -704,7 +708,8 @@ async def sweep_orphaned_documents(table_name: str = "lightrag_pipeline_stage_ru
             GROUP BY run_id
         )
         SELECT ee.run_id, ee.shard_count, ee.total_shards, ee.done_shards, ee.workspace_id, ee.doc_id,
-               ee.doc_type, ee.meta_doc_type, ee.legal_doc_id, ee.document_name, ee.file_path
+               ee.doc_type, ee.meta_doc_type, ee.legal_doc_id, ee.document_name, ee.file_path,
+               ee.run_started_at
         FROM ee_summary ee
         WHERE ee.total_shards >= ee.shard_count
           AND ee.done_shards = ee.total_shards
@@ -803,6 +808,7 @@ async def sweep_orphaned_documents(table_name: str = "lightrag_pipeline_stage_ru
             doc_type=canonical_doc_type,
             attempt=1,
             metadata=meta,
+            run_started_at=row.get("run_started_at"),
         )
         events.append(event)
         event_rows.append((run_id, workspace_id, doc_id, event.model_dump_json()))
@@ -871,7 +877,8 @@ async def sweep_orphaned_kg_embedding_documents(
                km.event_json->'metadata'->>'doc_type' as meta_doc_type,
                km.event_json->'metadata'->>'legal_document_id' as legal_doc_id,
                km.event_json->'metadata'->>'document_name' as document_name,
-               km.event_json->'metadata'->>'file_path' as file_path
+               km.event_json->'metadata'->>'file_path' as file_path,
+               {run_started_at_sql("km.event_json")} as run_started_at
         FROM {table_name} km
         WHERE km.stage = 'kg_merge'
           AND km.status = 'done'
@@ -967,6 +974,7 @@ async def sweep_orphaned_kg_embedding_documents(
                 attempt=1,
                 artifact_uri=payload_uri,
                 metadata=meta,
+                run_started_at=row.get("run_started_at"),
             )
             events.append(event)
             event_rows.append(

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import copy
 import os
 import time
 from collections import Counter
@@ -156,12 +155,16 @@ async def extract_legal_entities(
     """Run optimized legal-document KG extraction and append hierarchy edges."""
 
     started = time.perf_counter()
-    legal_config = copy.deepcopy(global_config)
-    legal_config.setdefault("addon_params", {})["entity_types"] = (
-        DEFAULT_LEGAL_ENTITY_TYPES
-    )
     conditional_gleaning = _env_bool("LEGAL_EXTRACTION_CONDITIONAL_GLEANING", False)
-    legal_config.setdefault("addon_params", {})["conditional_gleaning"] = conditional_gleaning
+    # Not a deep copy: that rebuilds the tokenizer (about 50 MB) for every shard
+    legal_config = {
+        **global_config,
+        "addon_params": {
+            **(global_config.get("addon_params") or {}),
+            "entity_types": DEFAULT_LEGAL_ENTITY_TYPES,
+            "conditional_gleaning": conditional_gleaning,
+        },
+    }
     doc_id = next(
         (
             chunk.get("full_doc_id")

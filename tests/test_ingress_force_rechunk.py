@@ -8,7 +8,9 @@ from kafka_worker import ingress
 from kafka_worker.models import KmsEvent
 
 
-def _make_adapter(monkeypatch, run_finalized: bool = False, completed_stages: tuple = ()) -> ingress.IngressAdapter:
+def _make_adapter(
+    monkeypatch, run_finalized: bool = False, completed_stages: tuple = (), recorded_stages: tuple = ()
+) -> ingress.IngressAdapter:
     monkeypatch.setattr(
         ingress, "create_partition_allocator_from_env", lambda: MagicMock()
     )
@@ -16,6 +18,9 @@ def _make_adapter(monkeypatch, run_finalized: bool = False, completed_stages: tu
     done = set(completed_stages) | ({"finalize"} if run_finalized else set())
     coordinator.are_stages_complete = AsyncMock(
         side_effect=lambda run_id, stages: all(str(getattr(s, "value", s)) in done for s in stages)
+    )
+    coordinator.has_any_stage_records = AsyncMock(
+        side_effect=lambda run_id, stages: any(s.value in recorded_stages for s in stages)
     )
     monkeypatch.setattr(ingress, "create_coordinator_from_env", lambda: coordinator)
     monkeypatch.setattr(ingress, "pull_legal_document", AsyncMock())
@@ -267,3 +272,16 @@ def test_duplicate_kms_dispatch_reuses_fresh_run(monkeypatch):
     run_ids = [call.args[3].run_id for call in publish_mock.await_args_list]
     assert run_ids[0] == run_ids[1] == "42-rechunk-1000"
     assert run_ids[2] == f"42-rechunk-{int(1000.0 + ingress.FRESH_RUN_REUSE_SECONDS + 5)}"
+
+
+def test_leftover_embedding_rows_of_an_unfinished_run_create_fresh_run(monkeypatch):
+    adapter = _make_adapter(monkeypatch, recorded_stages=("chunk_embedding",))
+    monkeypatch.setattr(ingress, "is_terminal_status", AsyncMock(return_value=False))
+    publish_mock = AsyncMock()
+    monkeypatch.setattr(ingress, "publish_pipeline_event", publish_mock)
+
+    asyncio.run(adapter.process_message("kms.doc.legal.chunking", _legal_event(status="CHUNKING")))
+
+    pipeline_event = publish_mock.await_args.args[3]
+    assert re.match(r"^42-rechunk-\d+$", pipeline_event.run_id)
+    assert pipeline_event.metadata["force_rechunk"] is True

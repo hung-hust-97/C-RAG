@@ -33,6 +33,12 @@ TERMINAL_STATUSES = {"PROCESSED", "COMPLETED", "FAILED", "DUPLICATED"}
 # KMS can publish the same dispatch more than once a few seconds apart; reusing the fresh run_id for that
 # window lets the coordinator drop the copy instead of running the document twice.
 FRESH_RUN_REUSE_SECONDS = 600
+POST_CHUNKING_STAGES = [
+    StageName.CHUNK_EMBEDDING,
+    StageName.ENTITY_EXTRACTION,
+    StageName.KG_MERGE,
+    StageName.KG_EMBEDDING,
+]
 
 
 def _deserialize_kms_event(raw: bytes) -> KmsEvent | None:
@@ -141,6 +147,9 @@ class IngressAdapter:
             for stages in ([StageName.FINALIZE], [stage_name]):
                 if await self.coordinator.are_stages_complete(run_id, stages):
                     return True
+            # Rows left by an unfinished run would mark the first shards of the new content as done
+            if stage_name == StageName.CHUNKING:
+                return await self.coordinator.has_any_stage_records(run_id, POST_CHUNKING_STAGES)
         except Exception as e:
             logger.warning(f"Failed to check completed stages for run {run_id}: {e}")
         return False
